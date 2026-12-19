@@ -78,7 +78,9 @@ async function onDispatch(t, d) {
 async function onMessage(msg) {
   const me = gw.userId;
   const direct = msg.mention_everyone || msg.mentions?.some?.((m) => m.id === me) || new RegExp(`<@!?${me}>`).test(msg.content);
-  if (!direct || seen.has(msg.id)) return;
+  const ref = msg.referenced_message;
+  const isReplyToBot = !!ref && ref.author?.id === me; // ตอบกลับข้อความของบอท = คุยต่อโดยไม่ต้อง mention
+  if ((!direct && !isReplyToBot) || seen.has(msg.id)) return;
   seen.add(msg.id); if (seen.size > 50) seen.delete(seen.values().next().value);
   const clean = msg.content.replace(/<@!?[0-9]+>/g, "").trim();
   if (!clean) return;
@@ -89,11 +91,15 @@ async function onMessage(msg) {
   try {
     const r = await fetch(WORKER_BASE + "/internal/task", {
       method: "POST", headers: { "Content-Type": "application/json", "x-internal-secret": SECRET }, signal: AbortSignal.timeout(40000),
-      body: JSON.stringify({ role: m ? m[1].toLowerCase() : "ceo", question: clean.replace(/^(ceo|coo|cto|cmo|chro)\b\s*/i, ""), user_id: msg.author.id, channel_id: msg.channel_id, message_id: msg.id }),
+      body: JSON.stringify({ role: m ? m[1].toLowerCase() : undefined, reply_to: ref ? { message_id: ref.id, content: String(ref.content || "").slice(0, 1500), is_bot: ref.author?.id === me } : undefined, question: clean.replace(/^(ceo|coo|cto|cmo|chro)\b\s*/i, ""), user_id: msg.author.id, channel_id: msg.channel_id, message_id: msg.id }),
     });
     if (!r.ok) throw new Error("worker " + r.status);
     const out = await r.json();
-    await reply(out.text || "⏳ งานเข้าคิวแล้ว กำลังประมวลผลต่อ — คำตอบจะตามมาในช่องนี้", !!out.text);
+    const sent = await reply(out.text || "⏳ งานเข้าคิวแล้ว กำลังประมวลผลต่อ — คำตอบจะตามมาในช่องนี้", !!out.text);
+    // ผูก id ข้อความบอทกับงาน เพื่อให้ผู้ใช้ reply ข้อความนี้แล้วคุยต่อได้
+    if (sent?.id && out.task_id && out.text) {
+      fetch(WORKER_BASE + "/internal/bind", { method: "POST", headers: { "Content-Type": "application/json", "x-internal-secret": SECRET }, body: JSON.stringify({ task_id: out.task_id, bot_message_id: sent.id }), signal: AbortSignal.timeout(10000) }).catch((e) => log.error("[bind]", e.message));
+    }
   } catch (e) {
     log.error("[gateway] task:", e.message);
     await reply("⚠️ ระบบขัดข้องชั่วคราว จะลองใหม่เองครับ/ค่ะ");
