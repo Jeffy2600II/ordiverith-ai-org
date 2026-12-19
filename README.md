@@ -1,27 +1,31 @@
-# ORDIVERITH AI C-Suite
+# ordiverith-ai-org
 
-ระบบทีมผู้บริหาร AI (CEO/COO/CTO/CMO/CHRO) สำหรับเซิร์ฟเวอร์ Discord Rowings Universe
+ระบบ AI C-Suite ของ ORDIVERITH: **Worker (สมอง)** บน Cloudflare + **Gateway (มือ/หู)** บน Render (Docker) + **Supabase** (ความจำ/คิวงาน/trace)
 
-- **Runtime:** Cloudflare Worker (`ordiverith-ai-csuite`) — Slash Commands + Cron Triggers ทุก 2 นาที (ไม่ใช้ Gateway)
-- **Database:** Supabase (agent_tasks, agent_audit, agent_notes, agent_pending, ai_logs, team_actions, agent_config)
-- **Models:** groq → gemini → Workers AI (`@cf/openai/gpt-oss-120b` → `llama-3.3-70b-fp8-fast` → `llama-3.1-8b`)
-- **Deploy:** `bash scripts/deploy_worker.sh` (ใช้ `keep_bindings` เพื่อไม่ให้ secrets หาย)
+```
+gateway/    Discord gateway + ตัวลงมือสั่ง Discord (Node 22, ไม่มี dependency, Docker)
+worker/     Cloudflare Worker (src/ = โค้ดที่รันจริง, test/)  — engine v2 อยู่ใน src/v2.js
+supabase/   migrations
+docs/       สถาปัตยกรรมและขั้นตอนย้าย
+```
 
-## โมดูล
-| ไฟล์ | หน้าที่ |
-|---|---|
-| index.js | จุดเข้ารับ interaction + cron |
-| commands.js | นิยาม slash commands (/ask /briefing /status /actions /veto) |
-| agent.js | agent loop (JSON tool-calling, ความจำ, history) |
-| prompts.js | system prompt 5 ตำแหน่ง + กติกา grounding |
-| models.js | model routing หลาย provider |
-| tools.js | เครื่องมือทั้งหมด + คิวงานเสี่ยงสูง 20 นาที |
-| autonomy.js | heartbeat ริเริ่มงานเอง (CEO/CTO/CMO/CHRO) |
-| db.js / supabase.js | Supabase REST |
-| dc.js / discord.js | Discord API |
-| verify.js / util.js | signature verify + helpers |
+## ทำงานประจำวัน
+แตก `feature/xxx` → PR (CI รัน test + docker build) → merge `main` → Render build Docker ใหม่เอง · GitHub Actions deploy Worker (ต้องมี secrets ด้านล่าง)
 
-## วิธีใช้ในเซิร์ฟเวอร์
-- `/ask question:... role:ceo|coo|cto|cmo|chro` — ถาม/สั่งงานทีม
-- `/briefing`, `/status` — สรุป/สถานะระบบ
-- `/actions`, `/veto id:N` — คิวงานเสี่ยงสูง (owner เท่านั้น)
+```bash
+cd gateway && npm test      # ทดสอบ rate-limit/retry/exec กับ Discord จำลอง
+cd worker  && npm test      # ทดสอบ engine v2 (planner/executor) ด้วย fetch จำลอง
+```
+
+## เปิด/ปิด engine v2 (ย้อนกลับได้ทันที)
+```sql
+insert into agent_config(key,value) values ('engine','"v2"') on conflict (key) do update set value='"v2"';  -- เปิด
+update agent_config set value='"v1"' where key='engine';                                                  -- ปิด (กลับ v1)
+```
+v2 ใช้กับงานที่ **owner สั่งตรง** เท่านั้น; ถ้า v2 ทำไม่ได้ (โมเดลล้ม/ไม่มีสถานะ) จะถอยกลับ v1 เอง ดูร่องรอยที่ตาราง `agent_trace`
+
+## GitHub secrets ที่ต้องมี (สำหรับ deploy Worker อัตโนมัติ)
+`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` — secrets ของ Worker (GROQ_API_KEY ฯลฯ) ไม่อยู่ใน repo และคงอยู่ข้าม deploy (`keep_vars`)
+
+## Render (gateway)
+Docker, `rootDir: gateway` — ดู `render.yaml` · env: `WORKER_BASE`, `INTERNAL_SECRET` (ต้องตรงกับ secret ของ Worker), `DISCORD_BOT_TOKEN` (ไม่ตั้ง = ขอผ่าน `/internal/bootstrap`)

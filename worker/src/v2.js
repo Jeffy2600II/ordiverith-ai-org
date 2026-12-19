@@ -1,0 +1,298 @@
+// Engine v2 — Planner/Executor
+// หลักคิด: AI วางแผนครั้งเดียว (native tool-calling, หลาย action ต่อคำขอ) โค้ดลงมือเอง ไม่วนทีละก้าว
+//   คำสั่งชัดเจนของ owner (เช่น "ลบช่อง x, y") ไม่ผ่านโมเดลเลย → ทำเป็นวินาที
+// เปิดใช้ด้วย agent_config.engine = "v2" (ค่าอื่น = v1 เดิม) และใช้กับงานของ owner เท่านั้น
+// ถ้า v2 พังหรือโมเดลไม่พร้อม → คืน { fallback: true } ให้ v1 ทำต่อ
+import { sb, getConfig, audit } from "./db.js";
+import { dc } from "./dc.js";
+import { PERSONAS } from "./prompts.js";
+import { TOOLS, postStaff } from "./tools.js";
+import { toolChat } from "./models.js";
+
+const QUEUE_DELAY_MIN = 20;
+const GATEWAY_TIMEOUT_MS = 25e3;
+
+// ชื่อเครื่องมือเดิม → op ของ gateway (/internal/exec)
+const GW_OP = {
+  discord_send_message: "send_message",
+  discord_create_channel: "create_channel",
+  discord_edit_channel: "edit_channel",
+  discord_delete_channel: "delete_channel",
+  discord_create_role: "create_role",
+  discord_delete_role: "delete_role",
+  discord_assign_role: "assign_role",
+  discord_timeout_member: "timeout",
+  discord_kick_member: "kick",
+  discord_ban_member: "ban",
+  discord_create_event: "create_event",
+  discord_create_invite: "create_invite",
+};
+// เครื่องมือที่ v2 เปิดให้ planner ใช้ (นอกเหนือจาก Discord ops)
+const LOCAL_TOOLS = ["note_write", "notify_staff", "delegate"];
+const PLANNER_TOOLS = [...Object.keys(GW_OP), ...LOCAL_TOOLS];
+
+const norm = (s) => String(s ?? "").toLowerCase().replace(/[^0-9a-z\u0e00-\u0e7f]/g, "");
+const isHigh = (name) => TOOLS[name]?.risk === "high";
+
+// ───────── สถานะเซิร์ฟเวอร์: gateway (แคช event) → ถ้าไม่ได้ ใช้ Discord REST ──────────
+async function gatewayFetch(env, path, init = {}) {
+  if (!env.GATEWAY_URL || !env.INTERNAL_SECRET) throw new Error("ไม่ได้ตั้ง GATEWAY_URL/INTERNAL_SECRET");
+  const res = await fetch(env.GATEWAY_URL.replace(/\/$/, "") + path, {
+    ...init,
+    headers: { "x-internal-secret": env.INTERNAL_SECRET, "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(GATEWAY_TIMEOUT_MS),
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch {}
+  if (!res.ok && !(json && Array.isArray(json.results))) throw new Error(`gateway ${res.status}: ${text.slice(0, 160)}`);
+  return json;
+}
+
+const parseRow = (row, kind) => {
+  const p = row.split("|");
+  return kind === "ch" ? { id: p[0], name: p[1], type: p[2], parent: p[3] } : { id: p[0], name: p[1] };
+};
+
+export async function loadState(env, cfg) {
+  try {
+    const q = cfg.guild_id ? `?guild_id=${cfg.guild_id}` : "";
+    const s = await gatewayFetch(env, "/internal/state" + q);
+    return { source: "gateway", name: s.name, members: s.members, channels: s.channels.map((r) => parseRow(r, "ch")), roles: s.roles.map((r) => parseRow(r, "ro")) };
+  } catch (gwErr) {
+    if (!cfg.guild_id) throw gwErr;
+    const [g, chs, roles] = await Promise.all([
+      dc(env, "GET", `/guilds/${cfg.guild_id}?with_counts=true`),
+      dc(env, "GET", `/guilds/${cfg.guild_id}/channels`),
+      dc(env, "GET", `/guilds/${cfg.guild_id}/roles`),
+    ]);
+    const cats = Object.fromEntries(chs.filter((c) => c.type === 4).map((c) => [c.id, c.name]));
+    return {
+      source: "rest", name: g.name, members: g.approximate_member_count,
+      channels: chs.map((c) => ({ id: c.id, name: c.name, type: "t" + c.type, parent: cats[c.parent_id] ?? "-" })),
+      roles: roles.map((r) => ({ id: r.id, name: r.name })),
+    };
+  }
+}
+
+// สรุปสถานะแบบย่อให้โมเดล (ไม่ตัดกลางทาง — แต่บีบรูปแบบให้สั้น)
+export function stateBlock(st) {
+  const byCat = new Map();
+  for (const c of st.channels) {
+    if (c.type === "t4") continue;
+    const k = c.parent || "-";
+    if (!byCat.has(k)) byCat.set(k, []);
+    byCat.get(k).push(`${c.id}:${c.name}${c.type === "t2" ? "(voice)" : ""}`);
+  }
+  const chans = [...byCat].map(([k, v]) => `[${k}] ${v.join(", ")}`).join("\n");
+  const cats = st.channels.filter((c) => c.type === "t4").map((c) => `${c.id}:${c.name}`).join(", ");
+  return `\n\nสถานะเซิร์ฟเวอร์จริงตอนนี้ (${st.name}, สมาชิก ${st.members ?? "?"}):\nหมวด: ${cats || "-"}\nช่อง (id:ชื่อ จัดตามหมวด):\n${chans || "-"}\nroles: ${st.roles.map((r) => `${r.id}:${r.name}`).join(", ")}`;
+}
+
+// ───────── ทางลัด: คำสั่งลบช่องที่ชัดเจน ไม่ผ่านโมเดล ──────────
+const DELETE_CH = /^\s*(?:ช่วย|กรุณา|ช่วยกรุณา)?\s*(?:ลบ|delete|remove)\s*(?:ช่อง|channels?)\s*[:：]?\s*(.+?)\s*$/is;
+function splitNames(s) {
+  return s.split(/\s*(?:,|，|、|\n|\band\b|และ|กับ)\s*/i)
+    .map((x) => x.trim().replace(/^[<#"'`“”‘’]+|[>"'`“”‘’]+$/g, "").replace(/^#/, "").trim())
+    .filter(Boolean);
+}
+function resolveChannel(st, ref) {
+  const id = String(ref).replace(/[<#>]/g, "");
+  if (/^\d{15,25}$/.test(id)) return st.channels.find((c) => c.id === id) ?? null;
+  const exact = st.channels.filter((c) => c.name.toLowerCase() === id.toLowerCase());
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) return null;
+  const n = norm(id);
+  if (!n) return null;
+  const loose = st.channels.filter((c) => norm(c.name) === n);
+  return loose.length === 1 ? loose[0] : null;
+}
+export function fastPlan(goal, st) {
+  const m = DELETE_CH.exec(goal);
+  if (!m) return null;
+  const refs = splitNames(m[1]);
+  if (!refs.length || refs.length > 25) return null;
+  const targets = [];
+  for (const r of refs) {
+    const c = resolveChannel(st, r);
+    if (!c) return null; // ถ้าหาไม่เจอ/กำกวมแม้แต่อันเดียว → ส่งให้ planner คิด
+    if (!targets.some((t) => t.id === c.id)) targets.push(c);
+  }
+  return targets.map((c) => ({ name: "discord_delete_channel", args: { channel: c.id, reason: "owner สั่งลบ" }, label: `#${c.name}` }));
+}
+
+// ───────── Planner (โมเดล 1 คำขอ, native tool-calling) ──────────
+function toolSchemas(role) {
+  return PLANNER_TOOLS.filter((n) => TOOLS[n]).map((name) => {
+    const t = TOOLS[name];
+    const props = {}; const required = [];
+    for (const [k, v] of Object.entries(t.args ?? {})) {
+      props[k] = { type: "string", description: String(v) };
+      if (!/ถ้ามี/.test(String(v)) && v !== "true/false") required.push(k);
+    }
+    return { type: "function", function: { name, description: t.desc, parameters: { type: "object", properties: props, required, additionalProperties: false } } };
+  });
+}
+
+const PLANNER_RULES = `
+โหมดทำงาน: คุณได้รับคำสั่งจาก owner โดยตรง ให้วางแผนแล้วเรียกเครื่องมือ "ทั้งหมดที่ต้องใช้ในคำตอบเดียว" (เรียกหลายตัวพร้อมกันได้) ระบบจะลงมือให้เอง
+- ใช้ id จากสถานะเซิร์ฟเวอร์ด้านล่างเท่านั้น อย่าเดา id
+- ถ้าไม่ต้องลงมืออะไร (ถามข้อมูล/ขอสรุป) ให้ตอบเป็นข้อความภาษาไทยสั้นๆ จากสถานะที่ให้ ไม่ต้องเรียกเครื่องมือ
+- ถ้าจะลบ/เตะ/แบน ให้ระบุเป้าหมายตามที่ owner สั่งเท่านั้น ห้ามขยายขอบเขตเอง
+- ห้ามเปิดเผย token/secret`;
+
+async function plan(env, role, goal, st) {
+  const persona = PERSONAS[role] ?? PERSONAS.ceo;
+  const system = persona.systemPrompt + PLANNER_RULES + stateBlock(st) + `\n\nเวลาปัจจุบัน (UTC): ${new Date().toISOString()} (ไทย = UTC+7)`;
+  const t0 = Date.now();
+  const r = await toolChat(env, { system, messages: [{ role: "user", content: String(goal) }], tools: toolSchemas(role) });
+  const calls = (r.message.tool_calls ?? []).map((c) => {
+    let args = {};
+    try { args = JSON.parse(c.function.arguments || "{}"); } catch {}
+    return { name: c.function.name, args };
+  });
+  return { text: String(r.message.content ?? "").trim(), calls, model: r.model, tokens: r.tokens, ms: Date.now() - t0 };
+}
+
+// ───────── Executor (โค้ดล้วน) ──────────
+async function protectedIds(env, cfg) {
+  return [cfg.staff_channel_id, cfg.owner_id, cfg.bot_id].filter(Boolean).map(String);
+}
+
+function explicitlyAsked(goal, call, st) {
+  // เป้าหมายของ action เสี่ยงสูงต้องปรากฏในคำสั่งของ owner (id หรือชื่อ) ไม่ใช่สิ่งที่โมเดลเลือกเอง
+  const g = String(goal).toLowerCase();
+  const refs = [call.args.channel, call.args.role_id, call.args.user_id].filter(Boolean).map(String);
+  if (!refs.length) return false;
+  return refs.every((r) => {
+    if (g.includes(r.toLowerCase())) return true;
+    const obj = st.channels.find((c) => c.id === r) ?? st.roles.find((x) => x.id === r);
+    return !!obj && g.includes(String(obj.name).toLowerCase());
+  });
+}
+
+async function queueHigh(env, role, call, label) {
+  const after = new Date(Date.now() + QUEUE_DELAY_MIN * 6e4).toISOString();
+  const id = (await sb(env, "POST", "agent_pending", { role, tool: call.name, args: call.args, reason: String(call.args.reason ?? "").slice(0, 300), execute_after: after }))?.[0]?.id;
+  await postStaff(env, `⏳ **${role.toUpperCase()}** (v2) ขอ \`${call.name}\` ${label} — เป้าหมายไม่ได้ระบุตรงๆ ในคำสั่ง จึงเข้าคิว ${QUEUE_DELAY_MIN} นาที · ยกเลิกได้ด้วย \`/veto id:${id}\``).catch(() => {});
+  return `⏳ เข้าคิว #${id} ${label} (เป้าหมายไม่ได้ระบุตรงๆ — ทำอัตโนมัติใน ${QUEUE_DELAY_MIN} นาที ยกเลิกด้วย /veto id:${id})`;
+}
+
+async function execLocal(env, role, call, taskId) {
+  const t = TOOLS[call.name];
+  if (!t) throw new Error(`ไม่มีเครื่องมือ ${call.name}`);
+  const out = await t.run(env, call.args ?? {}, { role, taskId });
+  return String(out);
+}
+
+export async function executeCalls(env, { role, goal, calls, cfg, st, taskId, direct }) {
+  const lines = []; const trace = [];
+  const gwBatch = []; // { call, label, idx }
+  const outcomes = new Array(calls.length);
+
+  for (const [i, call] of calls.entries()) {
+    const t = TOOLS[call.name];
+    const label = call.label ?? labelOf(call, st);
+    if (!t || !PLANNER_TOOLS.includes(call.name)) { outcomes[i] = { ok: false, text: `❌ ${call.name}: ไม่มีเครื่องมือนี้` }; continue; }
+    if (isHigh(call.name) && !direct && !explicitlyAsked(goal, call, st)) {
+      outcomes[i] = { ok: true, text: await queueHigh(env, role, call, label), queued: true }; continue;
+    }
+    if (GW_OP[call.name]) gwBatch.push({ call, label, idx: i });
+  }
+
+  // Discord ops ทั้งหมดส่งเป็นชุดเดียวไป gateway (มีคิว rate-limit/ retry 429 ในตัว)
+  if (gwBatch.length) {
+    const t0 = Date.now();
+    let results;
+    try {
+      const body = { guild_id: cfg.guild_id, owner_id: cfg.owner_id, bot_id: cfg.bot_id, protected_ids: await protectedIds(env, cfg), actions: gwBatch.map((b, n) => ({ id: n, op: GW_OP[b.call.name], args: b.call.args })) };
+      results = (await gatewayFetch(env, "/internal/exec", { method: "POST", body: JSON.stringify(body) })).results;
+    } catch (gwErr) {
+      // gateway ไม่ตอบ → ลงมือเองผ่าน Discord REST ตรง (ช้ากว่า/ไม่มีคิว แต่ไม่ค้าง)
+      results = [];
+      const prot = new Set(await protectedIds(env, cfg));
+      for (const b of gwBatch) {
+        const target = String(b.call.args.channel ?? b.call.args.user_id ?? "").replace(/[<#>]/g, "");
+        if (prot.has(target)) { results.push({ ok: false, error: "เป้าหมายนี้ระบบป้องกันไว้" }); continue; }
+        try { results.push({ ok: true, result: await execLocal(env, role, b.call, taskId) }); }
+        catch (e) { results.push({ ok: false, error: e.message }); }
+      }
+    }
+    gwBatch.forEach((b, n) => {
+      const r = results[n] ?? { ok: false, error: "ไม่มีผลจาก gateway" };
+      outcomes[b.idx] = { ok: r.ok, text: `${r.ok ? "✅" : "❌"} ${opTh(b.call.name)} ${b.label}${r.ok ? (r.result && r.result !== "ลบแล้ว" ? ` — ${r.result}` : "") : ` — ${r.error}`}` };
+      trace.push({ kind: "action", name: b.call.name, ok: !!r.ok, ms: r.ms ?? null, detail: { label: b.label, error: r.error ?? null } });
+    });
+    trace.push({ kind: "discord", name: "exec_batch", ok: results.every((r) => r.ok), ms: Date.now() - t0, detail: { n: gwBatch.length } });
+    for (const [n, b] of gwBatch.entries()) audit(env, role, b.call.name, b.call.args, !!results[n]?.ok, results[n]?.result ?? results[n]?.error ?? "").catch(() => {});
+  }
+
+  for (const [i, call] of calls.entries()) {
+    if (outcomes[i]) continue;
+    const t0 = Date.now();
+    try {
+      const out = await execLocal(env, role, call, taskId);
+      outcomes[i] = { ok: true, text: `✅ ${call.name}: ${out.slice(0, 200)}` };
+      trace.push({ kind: "action", name: call.name, ok: true, ms: Date.now() - t0 });
+    } catch (e) {
+      outcomes[i] = { ok: false, text: `❌ ${call.name}: ${e.message}` };
+      trace.push({ kind: "action", name: call.name, ok: false, ms: Date.now() - t0, detail: { error: e.message } });
+    }
+    audit(env, role, call.name, call.args, outcomes[i].ok, outcomes[i].text).catch(() => {});
+  }
+  for (const o of outcomes) lines.push(o.text);
+  return { lines, trace, allOk: outcomes.every((o) => o?.ok) };
+}
+
+const OP_TH = { discord_delete_channel: "ลบช่อง", discord_delete_role: "ลบ role", discord_create_channel: "สร้างช่อง", discord_edit_channel: "แก้ช่อง", discord_send_message: "ส่งข้อความถึง", discord_create_role: "สร้าง role", discord_assign_role: "ให้ role", discord_timeout_member: "timeout", discord_kick_member: "เตะ", discord_ban_member: "แบน", discord_create_event: "สร้างกิจกรรม", discord_create_invite: "สร้างลิงก์เชิญ" };
+const opTh = (n) => OP_TH[n] ?? n;
+function labelOf(call, st) {
+  const a = call.args ?? {};
+  const ref = a.channel ?? a.role_id ?? a.user_id ?? a.name ?? "";
+  const obj = st.channels.find((c) => c.id === ref) ?? st.roles.find((r) => r.id === ref);
+  return obj ? (st.channels.includes(obj) ? `#${obj.name}` : `@${obj.name}`) : String(ref).slice(0, 60);
+}
+
+async function writeTrace(env, taskId, rows) {
+  if (!rows.length) return;
+  await sb(env, "POST", "agent_trace", rows.map((r, i) => ({ task_id: taskId, step: i, ...r })), "return=minimal").catch((e) => console.error("trace failed:", e.message));
+}
+
+// ───────── จุดเข้า: เรียกจาก processTask ──────────
+export async function runV2(env, task) {
+  const t0 = Date.now();
+  const cfg = await getConfig(env).catch(() => ({}));
+  if (!cfg.guild_id) return { fallback: true, error: "ยังไม่ผูกเซิร์ฟเวอร์" };
+  const role = PERSONAS[task.role] ? task.role : "ceo";
+  const goal = String(task.goal ?? "");
+  const trace = [];
+
+  let st;
+  try { st = await loadState(env, cfg); } catch (e) { return { fallback: true, error: "โหลดสถานะเซิร์ฟเวอร์ไม่ได้: " + e.message }; }
+  trace.push({ kind: "discord", name: "state:" + st.source, ok: true, ms: Date.now() - t0 });
+
+  // 1) ทางลัด — ไม่ผ่านโมเดล
+  const fast = fastPlan(goal, st);
+  if (fast) {
+    const ex = await executeCalls(env, { role, goal, calls: fast, cfg, st, taskId: task.id, direct: true });
+    trace.push({ kind: "plan", name: "fast-path", ok: true, ms: 0, detail: { n: fast.length } }, ...ex.trace, { kind: "model", name: "total", ok: ex.allOk, ms: Date.now() - t0 });
+    await writeTrace(env, task.id, trace);
+    return { done: true, text: ex.lines.join("\n").slice(0, 1800) };
+  }
+
+  // 2) Planner — โมเดล 1 คำขอ
+  let p;
+  try { p = await plan(env, role, goal, st); }
+  catch (e) { await writeTrace(env, task.id, [...trace, { kind: "model", name: "planner", ok: false, detail: { error: String(e.message).slice(0, 300) } }]); return { fallback: true, error: e.message }; }
+  trace.push({ kind: "plan", name: p.model, ok: true, ms: p.ms, tokens: p.tokens ?? null, detail: { calls: p.calls.map((c) => c.name), text: p.text.slice(0, 120) } });
+
+  if (!p.calls.length) {
+    await writeTrace(env, task.id, [...trace, { kind: "model", name: "total", ok: true, ms: Date.now() - t0 }]);
+    return p.text ? { done: true, text: p.text.slice(0, 1800) } : { fallback: true, error: "planner ไม่ตอบอะไรเลย" };
+  }
+  const ex = await executeCalls(env, { role, goal, calls: p.calls, cfg, st, taskId: task.id, direct: false });
+  trace.push(...ex.trace, { kind: "model", name: "total", ok: ex.allOk, ms: Date.now() - t0 });
+  await writeTrace(env, task.id, trace);
+  const head = p.text ? p.text + "\n" : "";
+  return { done: true, text: (head + ex.lines.join("\n")).slice(0, 1800) };
+}

@@ -1,0 +1,182 @@
+// โค้ด gateway สำหรับเซิร์ฟเวอร์ Render (Node.js) — เก็บเป็น string เพื่อให้ Worker เสิร์ฟผ่าน /gateway.js
+// Render ดาวน์โหลดไปรันตอนสตาร์ต ไม่ต้องมี git repo
+// หน้าที่: เชื่อม Discord Gateway (WebSocket) ให้บอทออนไลน์ 24 ชม. + รับข้อความ mention ทันที
+//          แล้วส่งต่อให้ Cloudflare Worker ประมวลผล (สมองอยู่ที่ Worker เหมือนเดิม)
+export const GATEWAY_CODE = String.raw`
+const http = require("http");
+const crypto = require("crypto");
+
+const INTERNAL_SECRET = process.env.INTERNAL_SECRET || "";
+const PORT = process.env.PORT || 10000;
+
+let WORKER_BASE = "";    // ที่อยู่ Cloudflare Worker (สมอง)
+let BOOT = {};           // bot_token, app_id ฯลฯ จาก /internal/bootstrap
+
+// ─── HTTP server (Render health check + ช่วยดึง bootstrap) ───
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, "http://localhost");
+  if (url.pathname === "/healthz") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, gateway: !!ws, sessionId: session_id ? "connected" : "none" }));
+    return;
+  }
+  res.writeHead(404);
+  res.end("not found");
+});
+server.listen(PORT, () => console.log("[gateway] http listening on", PORT));
+
+async function fetchBootstrap() {
+  if (!WORKER_BASE) return false;
+  try {
+    const r = await fetch(WORKER_BASE + "/internal/bootstrap", {
+      headers: { "x-internal-secret": INTERNAL_SECRET },
+    });
+    if (!r.ok) throw new Error("bootstrap " + r.status);
+    BOOT = await r.json();
+    console.log("[gateway] bootstrap ok, bot_token:", BOOT.bot_token ? "present" : "MISSING");
+    return !!BOOT.bot_token;
+  } catch (e) {
+    console.error("[gateway] bootstrap failed:", e.message);
+    return false;
+  }
+}
+
+async function callWorker(path, body) {
+  const r = await fetch(WORKER_BASE + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-internal-secret": INTERNAL_SECRET },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) throw new Error("worker " + path + " -> " + r.status + " " + (await r.text()).slice(0, 200));
+  return r.json();
+}
+
+// ─── Discord Gateway (raw WebSocket ไม่ใช้ไลบรารี — ลด dependency ให้เหลือน้อยสุด) ───
+let ws = null;
+let session_id = null;
+let heartbeat_interval = null;
+let last_seq = null;
+let reconnect_delay = 1000;
+const pending = new Set(); // message id ที่กำลังประมวลผล กันซ้ำ
+
+// Node 22 มี WebSocket ในตัว (global) — ไม่ต้องติดตั้ง dependency ใด ๆ
+const WS = { OPEN: 1 };
+function connect() {
+  console.log("[gateway] connecting to Discord wss://gateway.discord.gg");
+  ws = new WebSocket("wss://gateway.discord.gg/?v=10&encoding=json");
+
+  function send(op, d) {
+    if (ws && ws.readyState === WS.OPEN) ws.send(JSON.stringify({ op, d, ...(last_seq != null ? { s: last_seq } : {}) }));
+  }
+
+  ws.addEventListener("open", () => { console.log("[gateway] ws open"); reconnect_delay = 1000; });
+  ws.addEventListener("close", (ev) => {
+    console.log("[gateway] ws close", ev.code);
+    clearInterval(heartbeat_interval);
+    setTimeout(connect, reconnect_delay);
+    reconnect_delay = Math.min(reconnect_delay * 2, 60000);
+  });
+  ws.addEventListener("error", (ev) => console.error("[gateway] ws error:", ev.message || ev.type));
+  ws.addEventListener("message", async (ev) => {
+    const payload = JSON.parse(typeof ev.data === "string" ? ev.data : Buffer.from(ev.data).toString());
+    const { t, op, d, s } = payload;
+    if (s) last_seq = s;
+
+    if (op === 10) { // Hello — รับ heartbeat interval แล้ว identify
+      heartbeat_interval = setInterval(() => send(1, last_seq), d.heartbeat_interval);
+      send(2, { // Identify
+        token: "Bot " + BOOT.bot_token,
+        intents: 33280, // GUILDS + GUILD_MESSAGES + MESSAGE_CONTENT
+        properties: { os: "linux", browser: "ordiverith-gateway", device: "ordiverith-gateway" },
+      });
+    }
+    if (op === 11) { /* heartbeat ack */ }
+    if (op === 7) { console.log("[gateway] asked to reconnect"); return ws.close(); }
+    if (t === "READY") { session_id = d.session_id; console.log("[gateway] READY as", d.user?.username); return; }
+    if (op === 1) { return send(1, last_seq); }
+
+    if (t === "MESSAGE_CREATE" && d.content) {
+      try {
+        await onMessage(d);
+      } catch (e) {
+        console.error("[gateway] onMessage error:", e.message);
+      }
+    }
+  });
+}
+
+async function onMessage(msg) {
+  if (msg.author?.bot) return;
+  // ตื่นเมื่อบอทถูก mention จริง ๆ เท่านั้น (@บอท / @everyone / @here)
+  const direct = msg.mention_everyone ||
+    msg.mentions?.some?.((m) => m.id === BOOT.app_id) ||
+    new RegExp("<@!?" + (BOOT.app_id || "0") + ">").test(msg.content);
+  if (!direct) return;
+  if (pending.has(msg.id)) return;
+  pending.add(msg.id);
+  if (pending.size > 20) pending.delete(pending.values().next().value);
+
+  // แสดง typing ให้ผู้ใช้รู้ว่ากำลังประมวลผล (ความรู้สึก "มันกำลังทำงานอยู่")
+  const auth = "Bot " + BOOT.bot_token;
+  await fetch("https://discord.com/api/v10/channels/" + msg.channel_id + "/typing", { method: "POST", headers: { Authorization: auth } }).catch(() => {});
+
+  const clean = msg.content.replace(/<@!?[0-9]+>/g, "").trim();
+  if (!clean) return;
+
+  // แยกตำแหน่งจากคำนำหน้า เช่น "cto ตรวจระบบหน่อย" / ค่าเริ่มต้น ceo
+  let role = "ceo";
+  const m = clean.match(/^(ceo|coo|cto|cmo|chro)\b/i);
+  if (m) role = m[1].toLowerCase();
+
+  try {
+    const out = await callWorker("/internal/task", {
+      role,
+      question: clean.replace(/^(ceo|coo|cto|cmo|chro)\b\s*/i, ""),
+      user_id: msg.author.id,
+      channel_id: msg.channel_id,
+      message_id: msg.id,
+    });
+    if (out.text) {
+      await fetch("https://discord.com/api/v10/channels/" + msg.channel_id + "/messages", {
+        method: "POST",
+        headers: { Authorization: auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: out.text.slice(0, 1900), allowed_mentions: { parse: [] }, message_reference: { message_id: msg.id } }),
+      });
+    } else {
+      // งานยังไม่เสร็จในงบเวลา — cron ของ Worker จะเก็บต่อ แล้ว gateway จะเข้าไปอ่านผลมาตอบในรอบถัดไป
+      await fetch("https://discord.com/api/v10/channels/" + msg.channel_id + "/messages", {
+        method: "POST",
+        headers: { Authorization: auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "⏳ งานเข้าคิวแล้ว กำลังประมวลผลต่อ — คำตอบจะตามมาในไม่กี่นาที", allowed_mentions: { parse: [] } }),
+      });
+    }
+  } catch (e) {
+    console.error("[gateway] worker call failed:", e.message);
+    await fetch("https://discord.com/api/v10/channels/" + msg.channel_id + "/messages", {
+      method: "POST",
+      headers: { Authorization: "Bot " + BOOT.bot_token, "Content-Type": "application/json" },
+      body: JSON.stringify({ content: "⚠️ ระบบขัดข้องชั่วคราว จะลองใหม่เองครับ/ค่ะ", allowed_mentions: { parse: [] } }),
+    }).catch(() => {});
+  }
+}
+
+// ─── วนรอบหลัก: รอ bootstrap จนได้ bot token แล้วเปิดเกตเวย์ ───
+(async () => {
+  WORKER_BASE = process.env.WORKER_BASE || "";
+  if (!WORKER_BASE || !INTERNAL_SECRET) {
+    console.error("[gateway] ต้องตั้ง WORKER_BASE และ INTERNAL_SECRET");
+    process.exit(1);
+  }
+  for (let i = 0; i < 40; i++) {
+    if (await fetchBootstrap()) break;
+    await new Promise((r) => setTimeout(r, 15000));
+  }
+  if (!BOOT.bot_token) { console.error("[gateway] no bot token, keep retrying"); }
+  connect();
+  setInterval(fetchBootstrap, 6 * 3600 * 1000); // refresh ทุก 6 ชม. กัน token ใหม่/หมดอายุ
+})();
+
+process.on("unhandledRejection", (e) => console.error("[gateway] unhandled:", e.message));
+`;
+
+

@@ -1,0 +1,1 @@
+{ "name": "ordiverith-worker", "private": true, "type": "module", "scripts": { "check": "for f in src/*.js; do node --check $f; done", "test": "node --test test/*.test.mjs" } }
