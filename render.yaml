@@ -1,0 +1,19 @@
+# Render Blueprint — gateway (Docker) ผูกกับรีโปนี้ push เข้า branch ที่กำหนด = deploy อัตโนมัติ
+services:
+  - type: web
+    name: ordiverith-gateway
+    runtime: docker
+    rootDir: gateway
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    branch: main            # ทดสอบก่อน: สร้างอีก service ชื่อ ordiverith-gateway-staging ชี้ branch develop
+    autoDeploy: true
+    healthCheckPath: /healthz
+    plan: free              # free จะหลับเมื่อไม่มี traffic — Worker ยิง /healthz ทุก 5 นาทีกันหลับ (ถ้าจะนิ่งจริงใช้ starter)
+    envVars:
+      - key: WORKER_BASE
+        sync: false         # https://ordiverith-ai-csuite.<subdomain>.workers.dev
+      - key: INTERNAL_SECRET
+        sync: false         # ค่าเดียวกับ secret INTERNAL_SECRET ของ Worker
+      - key: DISCORD_BOT_TOKEN
+        sync: false         # แนะนำ: ตั้งตรงที่นี่ แล้วเลิกให้ Worker ส่ง token มาทาง /internal/bootstrap

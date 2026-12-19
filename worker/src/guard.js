@@ -1,0 +1,180 @@
+// Guardrails — ด่านคุณภาพก่อนสร้างช่อง/event
+// ป้องกัน: สร้างช่องซ้ำ / ตั้งชื่อกำกวม ("อีเวนต์ใหม่") / สร้างถี่เกินไป
+import { dc } from "./dc.js";
+import { getConfig, setConfig, audit } from "./db.js";
+import { execTool, toolsFor, describeTools, postStaff } from "./tools.js";
+
+const CREATE_COOLDOWN_MS = 45 * 60 * 1000; // สร้างช่อง/event ได้ทุก 45 นาทีต่อตำแหน่ง
+const MIN_EVENT_NAME_LEN = 8;
+const LAZY_NAME = /อีเวนต์ใหม่|อีเว้นท์ใหม่|event\s*(ใหม่|new)|new\s*event|กิจกรรมใหม่|ช่องใหม่|ทดสอบ|test|ชั่วคราว|temp|draft/i;
+
+// ทำชื่อให้เทียบกันได้: ตัด emoji/ของตกแต่ง, ยูนิฟาย hyphen, เหลือไทย+อังกฤษ+ตัวเลข+- เท่านั้น
+function normalizeName(name) {
+  let t = String(name).toLowerCase();
+  t = t.replace(/[\u2010-\u2015\u2043\u2212]/g, "-"); // hyphen หลากพันธุ์ → -
+  t = t.replace(/[^0-9a-z\u0e00-\u0e7f-]/g, ""); // ตัด emoji/decoration/ช่องว่าง
+  t = t.replace(/-{2,}/g, "-").replace(/^-+|-+$/g, "");
+  return t;
+}
+
+function similar(a, b) {
+  const na = normalizeName(a);
+  const nb = normalizeName(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  // ชื่อสั้นที่ฝังอยู่ในชื่อยาว (เช่น "referral-challenge" ใน "referral-challenge-2")
+  const shorter = na.length <= nb.length ? na : nb;
+  const longer = na.length <= nb.length ? nb : na;
+  return shorter.length >= 8 && longer.includes(shorter);
+}
+
+async function cooldownLeft(env, role) {
+  const key = `create_cooldown_${role}`;
+  const cfg = await getConfig(env).catch(() => ({}));
+  const last = cfg[key] ? Date.parse(cfg[key]) : 0;
+  if (!last) return 0;
+  return Math.max(0, CREATE_COOLDOWN_MS - (Date.now() - last));
+}
+
+async function markCooldown(env, role) {
+  await setConfig(env, `create_cooldown_${role}`, new Date().toISOString()).catch(() => {});
+}
+
+async function listGuildChannels(env) {
+  const cfg = await getConfig(env).catch(() => ({}));
+  if (!cfg.guild_id) return [];
+  const chs = await dc(env, "GET", `/guilds/${cfg.guild_id}/channels`);
+  return chs.filter((c) => c.type === 0 || c.type === 5); // text + announcement
+}
+
+async function listScheduledEvents(env) {
+  const cfg = await getConfig(env).catch(() => ({}));
+  if (!cfg.guild_id) return [];
+  return await dc(env, "GET", `/guilds/${cfg.guild_id}/scheduled-events`);
+}
+
+async function block(env, role, reason, extra = "") {
+  await audit(env, role, "guard_block", { reason }, false, reason).catch(() => {});
+  return `🚫 ระบบกันซ้ำ (guardrails) ปฏิเสธการทำรายการนี้: ${reason}${extra ? `\n${extra}` : ""}\nหลักคิด: คุณภาพมาก่อนปริมาณ — ตรวจสอบสิ่งที่มีอยู่ก่อนสร้างใหม่เสมอ ถ้าจำเป็นจริงให้ปรับชื่อ/แนวคิดให้ชัดเจนและแตกต่างอย่างมีเหตุผล แล้วลองอีกครั้ง`;
+}
+
+// ตรวจก่อนสร้างช่อง: ซ้ำ? ถี่เกิน? ชื่อกำกวม?
+async function guardCreateChannel(env, role, args) {
+  const name = String(args?.name ?? "").trim();
+  if (!name) return null; // ให้ tools.js จัดการ error เอง
+
+  const wait = await cooldownLeft(env, role);
+  if (wait > 0) {
+    return block(
+      env, role,
+      `คุณเพิ่งสร้างช่อง/กิจกรรมไปไม่นานมานี้ (กติกา: ห่างกันอย่างน้อย 45 นาทีต่อตำแหน่ง)`,
+      `เหลืออีก ~${Math.ceil(wait / 60000)} นาที — ระหว่างนี้ให้ใช้ช่องที่มีอยู่ วางแผนใน note_write หรือตรวจสอบผลของสิ่งที่เพิ่งสร้างไปก่อน`
+    );
+  }
+
+  // ป้องกันชื่อกำกวมสองกรณี: ชื่อสั้นเกิน หรือชื่อตรงกับแบบแผนที่ขัดเกลาแล้ว (LAZY_NAME)
+  // ใช้ || — กำกวมแบบใดแบบหนึ่งก็บล็อก (เดิมใช้ && ทำให้ชื่อไทยยาว ๆ ที่ตรงแบบกำกวมลอดได้)
+  if (LAZY_NAME.test(name) || normalizeName(name).length < MIN_EVENT_NAME_LEN) {
+    return block(
+      env, role,
+      `ชื่อ "${name}" กำกวมเกินไป ไม่บอกว่าช่องนี้ไว้ทำอะไร`,
+      `ตั้งชื่อให้เฉพาะเจาะจงและสื่อความ เช่น "📣│ประกาศกิจกรรมรายสัปดาห์" ไม่ใช่ "ช่องใหม่"`
+    );
+  }
+
+  const existing = await listGuildChannels(env);
+  const dup = existing.find((c) => similar(name, c.name));
+  if (dup) {
+    const list = existing.map((c) => `• ${c.name} (id: ${c.id})`).join("\n");
+    return block(
+      env, role,
+      `มีช่องที่ทำหน้าที่เดียวกันอยู่แล้ว: "${dup.name}" (id: ${dup.id})`,
+      `ช่องทั้งหมดที่มีอยู่:\n${list}\n\nให้ใช้ช่องเดิมด้วย discord_send_message ถ้าต้องการประกาศอะไร ห้ามสร้างซ้ำ`
+    );
+  }
+  return null;
+}
+
+// ตรวจก่อนสร้าง event: ซ้ำ? ชื่อกำกวม? มีรายละเอียด? เวลาอนาคต?
+async function guardCreateEvent(env, role, args) {
+  const name = String(args?.name ?? "").trim();
+  if (!name) return null;
+
+  const wait = await cooldownLeft(env, role);
+  if (wait > 0) {
+    return block(
+      env, role,
+      `คุณเพิ่งสร้างช่อง/กิจกรรมไปไม่นานมานี้ (กติกา: ห่างกันอย่างน้อย 45 นาทีต่อตำแหน่ง)`,
+      `เหลืออีก ~${Math.ceil(wait / 60000)} นาที — ระหว่างนี้ให้วางแผนกิจกรรมใน note_write ก่อน`
+    );
+  }
+
+  if (LAZY_NAME.test(name) || normalizeName(name).length < MIN_EVENT_NAME_LEN) {
+    return block(
+      env, role,
+      `ชื่อกิจกรรม "${name}" กำกวมและไม่น่าสนใจ สมาชิกจะไม่เข้าใจว่ากิจกรรมคืออะไร`,
+      `ตั้งชื่อที่เฉพาะเจาะจงและน่าสนใจ เช่น "🏆 Referral Challenge สัปดาห์นี้ — ชิงรางวัลยศพิเศษ" พร้อมใส่ description อธิบายกติกา เวลา และรางวัล`
+    );
+  }
+
+  if (!args?.description || String(args.description).trim().length < 20) {
+    return block(
+      env, role,
+      `กิจกรรมต้องมีคำอธิบาย (description) อย่างน้อย 1-2 ประโยค: กติกาคืออะไร ทำอะไร ได้รางวัลอะไร`,
+      `กิจกรรมที่ไม่มีรายละเอียดคือกิจกรรมที่ไม่มีใครเข้าร่วม — อย่าสร้างกิจกรรมครึ่ง ๆ กลาง ๆ`
+    );
+  }
+
+  const start = Date.parse(args?.start_time ?? "");
+  if (!start || start <= Date.now()) {
+    return block(
+      env, role,
+      `เวลาเริ่มกิจกรรม (start_time) ต้องเป็นอนาคตในรูปแบบ ISO เช่น 2026-12-27T13:00:00+07:00`,
+      `ก่อนเลือกเวลา ให้คิดด้วยว่าช่วงไหนสมาชิกออนไลน์เยอะ (เย็น-ค่ำ เวลาไทย)`
+    );
+  }
+
+  const events = await listScheduledEvents(env);
+  const dup = events.find((e) => similar(name, e.name));
+  if (dup) {
+    const list = events.map((e) => `• ${e.name} [สถานะ ${e.status}] เริ่ม ${String(e.scheduled_start_time).slice(0, 16)}`).join("\n");
+    return block(
+      env, role,
+      `มีกิจกรรมคล้ายกันอยู่แล้ว: "${dup.name}" — ห้ามสร้างกิจกรรมซ้ำชื่อเดิม`,
+      `กิจกรรมทั้งหมดที่มีอยู่:\n${list || "• (ไม่มี)"}\n\nถ้าต้องการส่งเสริมกิจกรรมเดิม ให้ประกาศในช่องที่มีอยู่แทน`
+    );
+  }
+  return null;
+}
+
+// ตัวครอบ execTool — ทุกการเรียกเครื่องมือจาก agent ผ่านด่านนี้ก่อน
+export async function guardedExec(env, role, tool, args, opts = {}) {
+  try {
+    if (tool === "discord_create_channel" && !opts.fromQueue) {
+      const refusal = await guardCreateChannel(env, role, args);
+      if (refusal) return refusal;
+    }
+    if (tool === "discord_create_event" && !opts.fromQueue) {
+      const refusal = await guardCreateEvent(env, role, args);
+      if (refusal) return refusal;
+    }
+
+    const result = await execTool(env, role, tool, args, opts);
+
+    // สร้างสำเร็จ → จับเวลา cooldown
+    if (
+      (tool === "discord_create_channel" || tool === "discord_create_event") &&
+      typeof result === "string" &&
+      (result.includes("สร้างแล้ว") || result.includes("สร้างกิจกรรมแล้ว"))
+    ) {
+      await markCooldown(env, role);
+    }
+    return result;
+  } catch (err) {
+    return `ผิดพลาด: ${err.message}`;
+  }
+}
+
+export { execTool, toolsFor, describeTools, postStaff };
+
+

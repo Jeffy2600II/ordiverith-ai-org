@@ -1,0 +1,17 @@
+name: deploy-worker
+on:
+  push:
+    branches: [main]
+    paths: ["worker/**"]
+  workflow_dispatch:
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: worker
+          # secrets (GROQ_API_KEY ฯลฯ) ไม่อยู่ใน repo — ตั้งครั้งเดียวด้วย `wrangler secret put` และคงอยู่ข้าม deploy

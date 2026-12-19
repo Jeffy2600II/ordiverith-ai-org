@@ -1,0 +1,15 @@
+name = "ordiverith-ai-csuite"
+main = "src/index.js"
+compatibility_date = "2024-12-01"
+keep_vars = true   # ไม่ทับตัวแปร/secret ที่ตั้งไว้บน Cloudflare แล้ว
+
+[ai]
+binding = "AI"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+# Secrets (ตั้งด้วย wrangler secret put ห้ามใส่ในไฟล์นี้):
+#   GROQ_API_KEY, GROQ_API_KEY_2, DISCORD_BOT_TOKEN, DISCORD_PUBLIC_KEY, INTERNAL_SECRET,
+#   SUPABASE_SERVICE_KEY, GATEWAY_URL, CF_API_TOKEN
+# Vars: CF_ACCOUNT_ID, DISCORD_APP_ID, SUPABASE_URL
