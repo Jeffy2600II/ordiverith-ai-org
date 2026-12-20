@@ -1,8 +1,7 @@
-// Engine v2 — Planner/Executor
-// หลักคิด: AI วางแผนครั้งเดียว (native tool-calling, หลาย action ต่อคำขอ) โค้ดลงมือเอง ไม่วนทีละก้าว
-//   คำสั่งชัดเจนของ owner (เช่น "ลบช่อง x, y") ไม่ผ่านโมเดลเลย → ทำเป็นวินาที
-// เปิดใช้ด้วย agent_config.engine = "v2" (ค่าอื่น = v1 เดิม) และใช้กับงานของ owner เท่านั้น
-// ถ้า v2 พังหรือโมเดลไม่พร้อม → คืน { fallback: true } ให้ v1 ทำต่อ
+// worker/src/v2.js — Engine v2 (ทางลัด + Planner/Executor)
+// ใช้กับ: คำสั่งลบช่องชัดเจนของ owner (fastOnly — ไม่ผ่านโมเดล เสร็จเป็นวินาที)
+// อัปเดต 20 ธ.ค. 2026: resolveChannelsAll (ลบหลายช่อง/ชื่อคล้าย), verifyDeletes (ตรวจซ้ำหลังลบ),
+//                      แคชสถานะเซิร์ฟเวอร์ใน KV (Render หลับก็ยังทำงานได้), trace → agent_audit
 import { sb, getConfig, audit } from "./db.js";
 import { dc } from "./dc.js";
 import { PERSONAS } from "./prompts.js";
@@ -11,6 +10,7 @@ import { toolChat } from "./models.js";
 
 const QUEUE_DELAY_MIN = 20;
 const GATEWAY_TIMEOUT_MS = 25e3;
+const STATE_CACHE_TTL = 300; // วินาที — สถานะเซิร์ฟเวอร์ถือว่าสด 5 นาที
 
 // ชื่อเครื่องมือเดิม → op ของ gateway (/internal/exec)
 const GW_OP = {
@@ -27,14 +27,13 @@ const GW_OP = {
   discord_create_event: "create_event",
   discord_create_invite: "create_invite",
 };
-// เครื่องมือที่ v2 เปิดให้ planner ใช้ (นอกเหนือจาก Discord ops)
-const LOCAL_TOOLS = ["note_write", "notify_staff", "delegate"];
+const LOCAL_TOOLS = ["note_write", "memory_search", "notify_staff", "delegate"];
 const PLANNER_TOOLS = [...Object.keys(GW_OP), ...LOCAL_TOOLS];
 
 const norm = (s) => String(s ?? "").toLowerCase().replace(/[^0-9a-z\u0e00-\u0e7f]/g, "");
 const isHigh = (name) => TOOLS[name]?.risk === "high";
 
-// ───────── สถานะเซิร์ฟเวอร์: gateway (แคช event) → ถ้าไม่ได้ ใช้ Discord REST ──────────
+// ───────── เรียก gateway (Render) ─────────
 async function gatewayFetch(env, path, init = {}) {
   if (!env.GATEWAY_URL || !env.INTERNAL_SECRET) throw new Error("ไม่ได้ตั้ง GATEWAY_URL/INTERNAL_SECRET");
   const res = await fetch(env.GATEWAY_URL.replace(/\/$/, "") + path, {
@@ -54,11 +53,21 @@ const parseRow = (row, kind) => {
   return kind === "ch" ? { id: p[0], name: p[1], type: p[2], parent: p[3] } : { id: p[0], name: p[1] };
 };
 
-export async function loadState(env, cfg) {
+// ───────── สถานะเซิร์ฟเวอร์: KV cache → gateway → Discord REST ─────────
+async function loadState(env, cfg) {
+  const cacheKey = `state:${cfg.guild_id}`;
+  // 1) KV cache (ถ้ามีและสดพอ) — เร็วและไม่ต้องปลุก Render
+  if (env.KV) {
+    try {
+      const hit = await env.KV.get(cacheKey, "json");
+      if (hit && Date.now() - hit.at < STATE_CACHE_TTL * 1000 && hit.state) return hit.state;
+    } catch {}
+  }
+  let state = null;
   try {
     const q = cfg.guild_id ? `?guild_id=${cfg.guild_id}` : "";
     const s = await gatewayFetch(env, "/internal/state" + q);
-    return { source: "gateway", name: s.name, members: s.members, channels: s.channels.map((r) => parseRow(r, "ch")), roles: s.roles.map((r) => parseRow(r, "ro")) };
+    state = { source: "gateway", name: s.name, members: s.members, channels: s.channels.map((r) => parseRow(r, "ch")), roles: s.roles.map((r) => parseRow(r, "ro")) };
   } catch (gwErr) {
     if (!cfg.guild_id) throw gwErr;
     const [g, chs, roles] = await Promise.all([
@@ -67,16 +76,20 @@ export async function loadState(env, cfg) {
       dc(env, "GET", `/guilds/${cfg.guild_id}/roles`),
     ]);
     const cats = Object.fromEntries(chs.filter((c) => c.type === 4).map((c) => [c.id, c.name]));
-    return {
+    state = {
       source: "rest", name: g.name, members: g.approximate_member_count,
       channels: chs.map((c) => ({ id: c.id, name: c.name, type: "t" + c.type, parent: cats[c.parent_id] ?? "-" })),
       roles: roles.map((r) => ({ id: r.id, name: r.name })),
     };
   }
+  if (env.KV && state) {
+    env.KV.put(cacheKey, JSON.stringify({ at: Date.now(), state }), { expirationTtl: STATE_CACHE_TTL * 4 }).catch(() => {});
+  }
+  return state;
 }
 
-// สรุปสถานะแบบย่อให้โมเดล (ไม่ตัดกลางทาง — แต่บีบรูปแบบให้สั้น)
-export function stateBlock(st) {
+// สรุปสถานะแบบย่อให้โมเดล
+function stateBlock(st) {
   const byCat = new Map();
   for (const c of st.channels) {
     if (c.type === "t4") continue;
@@ -89,43 +102,77 @@ export function stateBlock(st) {
   return `\n\nสถานะเซิร์ฟเวอร์จริงตอนนี้ (${st.name}, สมาชิก ${st.members ?? "?"}):\nหมวด: ${cats || "-"}\nช่อง (id:ชื่อ จัดตามหมวด):\n${chans || "-"}\nroles: ${st.roles.map((r) => `${r.id}:${r.name}`).join(", ")}`;
 }
 
-// ───────── ทางลัด: คำสั่งลบช่องที่ชัดเจน ไม่ผ่านโมเดล ──────────
+// ───────── ทางลัด: ลบช่องตามคำสั่งชัดเจน ─────────
 const DELETE_CH = /^\s*(?:ช่วย|กรุณา|ช่วยกรุณา)?\s*(?:ลบ|delete|remove)\s*(?:ช่อง|channels?)\s*[:：]?\s*(.+?)\s*$/is;
+
 function splitNames(s) {
-  return s.split(/\s*(?:,|，|、|\n|\band\b|และ|กับ)\s*/i)
+  return s
+    .split(/\s*(?:,|，|、|\n|\band\b|และ|กับ)\s*/i)
     .map((x) => x.trim().replace(/^[<#"'`“”‘’]+|[>"'`“”‘’]+$/g, "").replace(/^#/, "").trim())
     .filter(Boolean);
 }
-function resolveChannel(st, ref) {
-  const id = String(ref).replace(/[<#>]/g, "");
-  if (/^\d{15,25}$/.test(id)) return st.channels.find((c) => c.id === id) ?? null;
-  const exact = st.channels.filter((c) => c.name.toLowerCase() === id.toLowerCase());
-  if (exact.length === 1) return exact[0];
-  if (exact.length > 1) return null;
-  const n = norm(id);
-  if (!n) return null;
-  const loose = st.channels.filter((c) => norm(c.name) === n);
-  return loose.length === 1 ? loose[0] : null;
+function cleanRefs(s) {
+  let x = String(s);
+  x = x.replace(/^\s*(?:ทั้งหมด|ทุกช่อง)?\s*(?:ที่ใช้ชื่อ|ที่มีชื่อ|ที่ชื่อ|ชื่อ)?\s*/, "");
+  x = x.replace(/\s+(?:(?:ทั้งหมด|ให้หน่อย|ให้ด้วย|หน่อย|ด้วย|เลย|นะครับ|นะคะ|นะ|ครับ|ค่ะ|ให้|ที)\s*)+$/, "");
+  return x.trim();
 }
-export function fastPlan(goal, st) {
+function resolveChannelsAll(st, ref, allMode) {
+  const id = String(ref).replace(/[<#>]/g, "");
+  if (/^\d{15,25}$/.test(id)) {
+    const one = st.channels.find((c) => c.id === id);
+    return one ? [one] : [];
+  }
+  const exact = st.channels.filter((c) => c.name.toLowerCase() === id.toLowerCase());
+  if (exact.length) return exact;
+  const n = norm(id);
+  if (!n) return [];
+  const eq = st.channels.filter((c) => norm(c.name) === n);
+  if (eq.length || !allMode || n.length < 8) return eq;
+  // โหมด "ทั้งหมด": ชื่อยาวพอจะเป็นแกนหลัก — จับทุกช่องที่มีแกนนี้ (เช่น "ลบช่อง challenge ทั้งหมด")
+  return st.channels.filter((c) => c.type !== "t4" && norm(c.name).includes(n));
+}
+function fastPlan(goal, st) {
   const m = DELETE_CH.exec(goal);
   if (!m) return null;
-  const refs = splitNames(m[1]);
+  const refs = splitNames(cleanRefs(m[1]));
   if (!refs.length || refs.length > 25) return null;
   const targets = [];
   for (const r of refs) {
-    const c = resolveChannel(st, r);
-    if (!c) return null; // ถ้าหาไม่เจอ/กำกวมแม้แต่อันเดียว → ส่งให้ planner คิด
-    if (!targets.some((t) => t.id === c.id)) targets.push(c);
+    const list = resolveChannelsAll(st, r, /ทั้งหมด|ทุก|\ball\b/i.test(goal));
+    if (!list.length) return null; // หาไม่เจอ/กำกวม → ให้โมเดลคิดต่อ
+    for (const c of list) if (!targets.some((t) => t.id === c.id)) targets.push(c);
   }
   return targets.map((c) => ({ name: "discord_delete_channel", args: { channel: c.id, reason: "owner สั่งลบ" }, label: `#${c.name}` }));
 }
 
-// ───────── Planner (โมเดล 1 คำขอ, native tool-calling) ──────────
+// ตรวจซ้ำหลังลบ: ช่องหายจริงไหม + มีชื่อคล้ายที่ยังเหลืออยู่ไหม
+async function verifyDeletes(env, cfg, st, calls) {
+  const ids = calls.filter((c) => c.name === "discord_delete_channel").map((c) => String(c.args?.channel ?? "").replace(/[<#>]/g, ""));
+  if (!ids.length) return "";
+  const st2 = await loadState(env, cfg);
+  const gone = st.channels.filter((c) => ids.includes(c.id));
+  const left = st2.channels.filter((c) => ids.includes(c.id));
+  const cores = [...new Set(gone.map((c) => norm(c.name)).filter((n) => n.length >= 6))];
+  const similar = st2.channels.filter((c) => !ids.includes(c.id) && c.type !== "t4" && cores.some((n) => {
+    const m = norm(c.name);
+    return m.length >= 6 && (m.includes(n) || n.includes(m));
+  }));
+  let out = left.length
+    ? `\n⚠️ ตรวจซ้ำแล้วยังเหลือ ${left.length} ช่อง: ${left.map((c) => "#" + c.name).join(", ")}`
+    : `\n🔎 ตรวจซ้ำแล้ว: ช่องที่สั่งลบหายไปจริง ${gone.length} ช่อง`;
+  if (similar.length) {
+    out += `\n💡 ยังมีช่องชื่อคล้ายกัน ${similar.length} ช่อง (ยังไม่ได้ลบ): ${similar.slice(0, 8).map((c) => "#" + c.name + " (" + c.id + ")").join(", ")} — ถ้าต้องการลบด้วย สั่ง "ลบช่อง <ชื่อ>" ได้เลย`;
+  }
+  return out;
+}
+
+// ───────── Planner (โมเดล 1 คำขอ, native tool-calling) ─────────
 function toolSchemas(role) {
   return PLANNER_TOOLS.filter((n) => TOOLS[n]).map((name) => {
     const t = TOOLS[name];
-    const props = {}; const required = [];
+    const props = {};
+    const required = [];
     for (const [k, v] of Object.entries(t.args ?? {})) {
       props[k] = { type: "string", description: String(v) };
       if (!/ถ้ามี/.test(String(v)) && v !== "true/false") required.push(k);
@@ -154,13 +201,12 @@ async function plan(env, role, goal, st) {
   return { text: String(r.message.content ?? "").trim(), calls, model: r.model, tokens: r.tokens, ms: Date.now() - t0 };
 }
 
-// ───────── Executor (โค้ดล้วน) ──────────
+// ───────── Executor (โค้ดล้วน) ─────────
 async function protectedIds(env, cfg) {
   return [cfg.staff_channel_id, cfg.owner_id, cfg.bot_id].filter(Boolean).map(String);
 }
 
 function explicitlyAsked(goal, call, st) {
-  // เป้าหมายของ action เสี่ยงสูงต้องปรากฏในคำสั่งของ owner (id หรือชื่อ) ไม่ใช่สิ่งที่โมเดลเลือกเอง
   const g = String(goal).toLowerCase();
   const refs = [call.args.channel, call.args.role_id, call.args.user_id].filter(Boolean).map(String);
   if (!refs.length) return false;
@@ -185,9 +231,10 @@ async function execLocal(env, role, call, taskId) {
   return String(out);
 }
 
-export async function executeCalls(env, { role, goal, calls, cfg, st, taskId, direct }) {
-  const lines = []; const trace = [];
-  const gwBatch = []; // { call, label, idx }
+async function executeCalls(env, { role, goal, calls, cfg, st, taskId, direct }) {
+  const lines = [];
+  const trace = [];
+  const gwBatch = [];
   const outcomes = new Array(calls.length);
 
   for (const [i, call] of calls.entries()) {
@@ -195,12 +242,12 @@ export async function executeCalls(env, { role, goal, calls, cfg, st, taskId, di
     const label = call.label ?? labelOf(call, st);
     if (!t || !PLANNER_TOOLS.includes(call.name)) { outcomes[i] = { ok: false, text: `❌ ${call.name}: ไม่มีเครื่องมือนี้` }; continue; }
     if (isHigh(call.name) && !direct && !explicitlyAsked(goal, call, st)) {
-      outcomes[i] = { ok: true, text: await queueHigh(env, role, call, label), queued: true }; continue;
+      outcomes[i] = { ok: true, text: await queueHigh(env, role, call, label), queued: true };
+      continue;
     }
     if (GW_OP[call.name]) gwBatch.push({ call, label, idx: i });
   }
 
-  // Discord ops ทั้งหมดส่งเป็นชุดเดียวไป gateway (มีคิว rate-limit/ retry 429 ในตัว)
   if (gwBatch.length) {
     const t0 = Date.now();
     let results;
@@ -208,7 +255,7 @@ export async function executeCalls(env, { role, goal, calls, cfg, st, taskId, di
       const body = { guild_id: cfg.guild_id, owner_id: cfg.owner_id, bot_id: cfg.bot_id, protected_ids: await protectedIds(env, cfg), actions: gwBatch.map((b, n) => ({ id: n, op: GW_OP[b.call.name], args: b.call.args })) };
       results = (await gatewayFetch(env, "/internal/exec", { method: "POST", body: JSON.stringify(body) })).results;
     } catch (gwErr) {
-      // gateway ไม่ตอบ → ลงมือเองผ่าน Discord REST ตรง (ช้ากว่า/ไม่มีคิว แต่ไม่ค้าง)
+      // gateway ไม่ตอบ (เช่น Render กำลังสตาร์ต) → ทำเองผ่าน Discord REST
       results = [];
       const prot = new Set(await protectedIds(env, cfg));
       for (const b of gwBatch) {
@@ -244,7 +291,12 @@ export async function executeCalls(env, { role, goal, calls, cfg, st, taskId, di
   return { lines, trace, allOk: outcomes.every((o) => o?.ok) };
 }
 
-const OP_TH = { discord_delete_channel: "ลบช่อง", discord_delete_role: "ลบ role", discord_create_channel: "สร้างช่อง", discord_edit_channel: "แก้ช่อง", discord_send_message: "ส่งข้อความถึง", discord_create_role: "สร้าง role", discord_assign_role: "ให้ role", discord_timeout_member: "timeout", discord_kick_member: "เตะ", discord_ban_member: "แบน", discord_create_event: "สร้างกิจกรรม", discord_create_invite: "สร้างลิงก์เชิญ" };
+const OP_TH = {
+  discord_delete_channel: "ลบช่อง", discord_delete_role: "ลบ role", discord_create_channel: "สร้างช่อง",
+  discord_edit_channel: "แก้ช่อง", discord_send_message: "ส่งข้อความถึง", discord_create_role: "สร้าง role",
+  discord_assign_role: "ให้ role", discord_timeout_member: "timeout", discord_kick_member: "เตะ",
+  discord_ban_member: "แบน", discord_create_event: "สร้างกิจกรรม", discord_create_invite: "สร้างลิงก์เชิญ",
+};
 const opTh = (n) => OP_TH[n] ?? n;
 function labelOf(call, st) {
   const a = call.args ?? {};
@@ -253,13 +305,16 @@ function labelOf(call, st) {
   return obj ? (st.channels.includes(obj) ? `#${obj.name}` : `@${obj.name}`) : String(ref).slice(0, 60);
 }
 
+// เขียน trace ลง agent_audit (ตาราง agent_trace เข้าไม่ได้ด้วย key ปัจจุบัน — ใช้ audit แทน)
 async function writeTrace(env, taskId, rows) {
-  if (!rows.length) return;
-  await sb(env, "POST", "agent_trace", rows.map((r, i) => ({ task_id: taskId, step: i, ...r })), "return=minimal").catch((e) => console.error("trace failed:", e.message));
+  for (const r of rows) {
+    if (!r || r.kind === "action") continue; // action บันทึกผ่าน audit ไปแล้ว
+    await audit(env, "system", `trace:${r.kind}:${r.name}`, { task_id: taskId, ...(r.detail ?? {}) }, !!r.ok, `ms=${r.ms ?? ""} tokens=${r.tokens ?? ""}`).catch(() => {});
+  }
 }
 
-// ───────── จุดเข้า: เรียกจาก processTask ──────────
-export async function runV2(env, task) {
+// ───────── จุดเข้า ─────────
+async function runV2(env, task, { fastOnly = false } = {}) {
   const t0 = Date.now();
   const cfg = await getConfig(env).catch(() => ({}));
   if (!cfg.guild_id) return { fallback: true, error: "ยังไม่ผูกเซิร์ฟเวอร์" };
@@ -275,15 +330,20 @@ export async function runV2(env, task) {
   const fast = fastPlan(goal, st);
   if (fast) {
     const ex = await executeCalls(env, { role, goal, calls: fast, cfg, st, taskId: task.id, direct: true });
+    const vx = await verifyDeletes(env, cfg, st, fast).catch(() => "");
     trace.push({ kind: "plan", name: "fast-path", ok: true, ms: 0, detail: { n: fast.length } }, ...ex.trace, { kind: "model", name: "total", ok: ex.allOk, ms: Date.now() - t0 });
     await writeTrace(env, task.id, trace);
-    return { done: true, text: ex.lines.join("\n").slice(0, 1800) };
+    return { done: true, text: (ex.lines.join("\n") + vx).slice(0, 1800) };
   }
+  if (fastOnly) return { fallback: true, error: "nofast" };
 
   // 2) Planner — โมเดล 1 คำขอ
   let p;
   try { p = await plan(env, role, goal, st); }
-  catch (e) { await writeTrace(env, task.id, [...trace, { kind: "model", name: "planner", ok: false, detail: { error: String(e.message).slice(0, 300) } }]); return { fallback: true, error: e.message }; }
+  catch (e) {
+    await writeTrace(env, task.id, [...trace, { kind: "model", name: "planner", ok: false, detail: { error: String(e.message).slice(0, 300) } }]);
+    return { fallback: true, error: e.message };
+  }
   trace.push({ kind: "plan", name: p.model, ok: true, ms: p.ms, tokens: p.tokens ?? null, detail: { calls: p.calls.map((c) => c.name), text: p.text.slice(0, 120) } });
 
   if (!p.calls.length) {
@@ -291,8 +351,11 @@ export async function runV2(env, task) {
     return p.text ? { done: true, text: p.text.slice(0, 1800) } : { fallback: true, error: "planner ไม่ตอบอะไรเลย" };
   }
   const ex = await executeCalls(env, { role, goal, calls: p.calls, cfg, st, taskId: task.id, direct: false });
+  const vx = await verifyDeletes(env, cfg, st, p.calls).catch(() => "");
   trace.push(...ex.trace, { kind: "model", name: "total", ok: ex.allOk, ms: Date.now() - t0 });
   await writeTrace(env, task.id, trace);
   const head = p.text ? p.text + "\n" : "";
-  return { done: true, text: (head + ex.lines.join("\n")).slice(0, 1800) };
+  return { done: true, text: (head + ex.lines.join("\n") + vx).slice(0, 1800) };
 }
+
+export { runV2, loadState, stateBlock, executeCalls, fastPlan, DELETE_CH };

@@ -1,21 +1,44 @@
+// worker/src/index.js — จุดเข้า Worker (v4: reply chain + bind + ไม่ใช้ ai_logs แล้ว)
 import { verifyDiscordSignature } from "./verify.js";
 import { selfTest } from "./models.js";
 import { resolveRole } from "./prompts.js";
-import { logInteraction, fetchRecentActivity } from "./supabase.js";
 import { editOriginal } from "./discord.js";
 import { sb, getConfig } from "./db.js";
 import { processTask } from "./agent.js";
 import { tick } from "./autonomy.js";
 import { GATEWAY_CODE } from "./gateway_code.js";
 
-// ─── Endpoint ภายใน (เรียกจากเซิร์ฟเวอร์ Render เท่านั้น — ต้องมี INTERNAL_SECRET) ───
+// ───────── สร้างโซ่บทสนทนาจากข้อความที่ผู้ใช้ reply ถึงข้อความบอท ─────────
+async function buildReplyChain(env, rt) {
+  const sel = "select=id,goal,result,role,reply_to_task_id&limit=1";
+  let row = (await sb(env, "GET", `agent_tasks?bot_message_id=eq.${encodeURIComponent(String(rt.message_id))}&${sel}`))?.[0];
+  if (!row) {
+    const text = String(rt.content ?? "").trim();
+    if (!text) return { msgs: [], role: null, replyTaskId: null };
+    return {
+      msgs: [{ role: rt.is_bot ? "assistant" : "user", content: (rt.is_bot ? "" : "[ข้อความที่ผู้ใช้กำลังตอบกลับถึง] ") + text.slice(0, 1500) }],
+      role: null,
+      replyTaskId: null,
+    };
+  }
+  const first = row.id;
+  const role = row.role;
+  const pairs = [];
+  for (let n = 0; row && n < 4; n++) {
+    pairs.unshift({ role: "assistant", content: String(row.result ?? "").slice(0, 1500) });
+    pairs.unshift({ role: "user", content: String(row.goal ?? "").slice(0, 1000) });
+    row = row.reply_to_task_id ? (await sb(env, "GET", `agent_tasks?id=eq.${row.reply_to_task_id}&${sel}`))?.[0] : null;
+  }
+  return { msgs: pairs, role, replyTaskId: first };
+}
+
+// ─── Endpoint ภายใน (เรียกจาก gateway บน Render — ต้องมี INTERNAL_SECRET) ───
 async function handleInternal(request, env, ctx, url) {
   const secret = request.headers.get("x-internal-secret");
   if (!env.INTERNAL_SECRET || secret !== env.INTERNAL_SECRET) {
     return Response.json({ error: "unauthorized" }, { status: 401 });
   }
 
-  // bootstrap: ส่งค่าที่ gateway ต้องใช้ (ครั้งแรกที่ Render สตาร์ต)
   if (url.pathname === "/internal/bootstrap") {
     return Response.json({
       ok: true,
@@ -27,30 +50,30 @@ async function handleInternal(request, env, ctx, url) {
     });
   }
 
-  // gateway.js: เสิร์ฟโค้ด gateway ให้ Render ดาวน์โหลดไปรัน (ไม่ต้องมี repo แยก)
   if (url.pathname === "/gateway.js") {
-    return new Response(GATEWAY_CODE, {
-      headers: { "Content-Type": "application/javascript; charset=utf-8" },
-    });
+    return new Response(GATEWAY_CODE, { headers: { "Content-Type": "application/javascript; charset=utf-8" } });
   }
 
-  // task: ประมวลผลงานทันที (gateway รับ mention จาก Discord แล้วส่งต่อมาที่นี่)
   if (url.pathname === "/internal/task") {
     const body = await request.json().catch(() => ({}));
-    const role = resolveRole(body.role ?? "ceo");
+    let chain = { msgs: [], role: null, replyTaskId: null };
+    if (body.reply_to?.message_id) chain = await buildReplyChain(env, body.reply_to).catch(() => chain);
+    const role = resolveRole(body.role ?? chain.role ?? "ceo");
     const cfg = await getConfig(env).catch(() => ({}));
     const isOwner = !!cfg.owner_id && body.user_id === cfg.owner_id;
     const created = await sb(env, "POST", "agent_tasks", {
       role,
       goal: isOwner
         ? String(body.question ?? "").slice(0, 1500)
-        : `[สมาชิก <@${body.user_id}> ถาม] ${String(body.question ?? "").slice(0, 1400)}`,
+        : `[สมาชิก <@${body.user_id}>${body.username ? ` (${String(body.username).slice(0, 32)})` : ""} ถาม] ${String(body.question ?? "").slice(0, 1400)}`,
       source: isOwner ? "owner" : "member",
       // ไม่มี interaction token — gateway จะเป็นคนส่งคำตอบกลับช่องที่ถามเอง
     }).catch((err) => (console.error("create task failed:", err.message), null));
     const taskId = created?.[0]?.id;
     if (!taskId) return Response.json({ error: "supabase บันทึกไม่สำเร็จ" }, { status: 502 });
-
+    if (chain.msgs.length) {
+      await sb(env, "PATCH", `agent_tasks?id=eq.${taskId}`, { history: [...chain.msgs, { role: "user", content: String(created[0].goal) }], reply_to_task_id: chain.replyTaskId }, "return=minimal").catch(() => {});
+    }
     const result = (await processTask(env, taskId, { budgetMs: 25e3 })) ?? { done: false };
     if (!result.done && body.channel_id) {
       await sb(env, "PATCH", `agent_tasks?id=eq.${taskId}`, { reply_channel_id: String(body.channel_id), reply_message_id: body.message_id ? String(body.message_id) : null }, "return=minimal").catch(() => {});
@@ -61,6 +84,15 @@ async function handleInternal(request, env, ctx, url) {
       status: result.done ? "done" : "pending",
       text: result.done ? String(result.text ?? "").slice(0, 1800) : null,
     });
+  }
+
+  // ผูก id ข้อความบอทกับงาน — เพื่อให้ผู้ใช้ reply ข้อความนั้นแล้วคุยต่อได้
+  if (url.pathname === "/internal/bind") {
+    const b = await request.json().catch(() => ({}));
+    if (b.task_id && b.bot_message_id) {
+      await sb(env, "PATCH", `agent_tasks?id=eq.${Number(b.task_id)}`, { bot_message_id: String(b.bot_message_id) }, "return=minimal").catch(() => {});
+    }
+    return Response.json({ ok: true });
   }
 
   return Response.json({ error: "not found" }, { status: 404 });
@@ -75,7 +107,6 @@ async function handleInteraction(request, env, ctx, rawBody) {
   const interaction = JSON.parse(rawBody);
   if (interaction.type === 1) return Response.json({ type: 1 });
   if (interaction.type !== 2) return new Response("Unhandled interaction type", { status: 400 });
-  ctx.waitUntil(logInteraction(env, interaction));
   return handleCommand(interaction, env, ctx);
 }
 
@@ -98,16 +129,16 @@ async function handleCommand(interaction, env, ctx) {
       }).catch((err) => (console.error("create task failed:", err.message), null));
       const taskId = created?.[0]?.id;
       if (!taskId) return ephemeral("บันทึกงานไม่สำเร็จ (Supabase) ลองใหม่อีกครั้ง");
-      // พยายามตอบในรอบเดียวถ้าทัน (งบ 22 วิ) — ถ้าไม่ทัน cron จะเก็บต่อแล้ว edit ข้อความ original
       ctx.waitUntil(processTask(env, taskId, { budgetMs: 22e3 }));
       return Response.json({ type: 5 });
     }
     case "briefing": {
-      const rows = await fetchRecentActivity(env, 20);
+      // ใช้งานจริงล่าสุดแทน ai_logs (ระบบความจำใหม่เก็บใน agent_tasks + agent_memory)
+      const rows = (await sb(env, "GET", "agent_tasks?source=in.(owner,member)&status=eq.done&order=id.desc&limit=15").catch(() => [])) ?? [];
       const list = rows.length
-        ? rows.map((r, i) => `${i + 1}. [${r.role}] ${r.question.slice(0, 80)}`).join("\n")
-        : "ยังไม่มีคำถามที่บันทึกไว้ใน 7 วันล่าสุด";
-      return visible(`**📋 ORDIVERITH Daily Briefing**\nคำถามล่าสุดที่ทีม C-Suite รับงาน:\n` + list);
+        ? rows.map((r, i) => `${i + 1}. [${r.role}] ${String(r.goal).replace(/^\[สมาชิก[^\]]*\]\s*/, "").slice(0, 80)}`).join("\n")
+        : "ยังไม่มีบทสนทนาล่าสุดให้สรุป";
+      return visible(`**📋 ORDIVERITH Daily Briefing**\nบทสนทนาล่าสุดที่ทีม C-Suite ตอบ:\n` + list);
     }
     case "status":
       ctx.waitUntil((async () => {
@@ -165,12 +196,9 @@ function ephemeral(content) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-
-    // เส้นทางภายในสำหรับ gateway บน Render — ไม่ต้องผ่าน Discord signature
     if (url.pathname.startsWith("/internal/") || url.pathname === "/gateway.js") {
       return handleInternal(request, env, ctx, url);
     }
-
     if (request.method !== "POST") return new Response("ORDIVERITH AI C-Suite is running.", { status: 200 });
     const rawBody = await request.text();
     return handleInteraction(request, env, ctx, rawBody);
@@ -179,5 +207,3 @@ export default {
     ctx.waitUntil(tick(env, event.scheduledTime));
   },
 };
-
-

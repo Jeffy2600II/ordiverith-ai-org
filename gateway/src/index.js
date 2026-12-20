@@ -91,7 +91,7 @@ async function onMessage(msg) {
   try {
     const r = await fetch(WORKER_BASE + "/internal/task", {
       method: "POST", headers: { "Content-Type": "application/json", "x-internal-secret": SECRET }, signal: AbortSignal.timeout(40000),
-      body: JSON.stringify({ role: m ? m[1].toLowerCase() : undefined, reply_to: ref ? { message_id: ref.id, content: String(ref.content || "").slice(0, 1500), is_bot: ref.author?.id === me } : undefined, question: clean.replace(/^(ceo|coo|cto|cmo|chro)\b\s*/i, ""), user_id: msg.author.id, channel_id: msg.channel_id, message_id: msg.id }),
+      body: JSON.stringify({ role: m ? m[1].toLowerCase() : undefined, reply_to: ref ? { message_id: ref.id, content: String(ref.content || "").slice(0, 1500), is_bot: ref.author?.id === me } : undefined, question: clean.replace(/^(ceo|coo|cto|cmo|chro)\b\s*/i, ""), user_id: msg.author.id, username: String(msg.author.username || "").slice(0, 32), channel_id: msg.channel_id, message_id: msg.id }),
     });
     if (!r.ok) throw new Error("worker " + r.status);
     const out = await r.json();
