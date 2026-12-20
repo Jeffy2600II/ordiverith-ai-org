@@ -24,7 +24,7 @@ function mock({ plan, gwDown = false } = {}) {
     if (u.includes("/agent_pending")) { calls.pending.push(body); return json([{ id: 77 }]); }
     if (u.includes("/agent_audit")) { calls.audit.push(body); return json(null, 201); }
     if (u.startsWith("http://sb")) return json([]);
-    if (u.includes("discord.com")) { calls.discord.push(u); return new Response(null, { status: 204 }); }
+    if (u.includes("discord.com")) { calls.discord.push([u, body]); return new Response(null, { status: 204 }); }
     throw new Error("unmocked " + u);
   };
   return calls;
@@ -50,7 +50,7 @@ test("runV2: ทางลัดไม่เรียกโมเดล ส่ง
   assert.ok(c.exec[0].protected_ids.includes("15"));
   assert.match(r.text, /✅ ลบช่อง #test-1/);
 });
-test("runV2: planner หลาย tool_calls — เป้าหมายที่ owner ระบุทำทันที ที่โมเดลเลือกเองเข้าคิว", async () => {
+test("runV2: planner หลาย tool_calls — เป้าหมายที่ owner ระบุทำทันที ที่โมเดลเลือกเองขออนุมัติ GUI", async () => {
   const mk = (name, args) => ({ id: name + args.channel, type: "function", function: { name, arguments: JSON.stringify(args) } });
   const c = mock({ plan: { content: "", tool_calls: [
     mk("discord_delete_channel", { channel: "test-1" }),
@@ -61,7 +61,13 @@ test("runV2: planner หลาย tool_calls — เป้าหมายที�
   assert.equal(c.groq, 1);
   assert.equal(c.exec[0].actions.map((a) => a.op).join(), "delete_channel,create_channel");
   assert.equal(c.pending.length, 1); assert.equal(c.pending[0].args.channel, "13");
-  assert.match(r.text, /เข้าคิว #77/);
+  assert.match(r.text, /ขออนุมัติแล้ว #77/);
+  // การ์ดอนุมัติ GUI: โพสต์ไปช่อง staff พร้อมปุ่ม อนุมัติ/ยกเลิก + ไม่มี JSON ดิบ
+  const card = c.discord.find(([u, b]) => u.includes("/channels/15/messages") && b?.components?.length);
+  assert.ok(card, "ต้องมีการ์ดอนุมัติพร้อมปุ่ม");
+  const labels = card[1].components[0].components.map((b) => b.label).join("|");
+  assert.match(labels, /อนุมัติทันที/); assert.match(labels, /ยกเลิก/);
+  assert.ok(!/\{"channel"/.test(card[1].content), "การ์ดต้องไม่มี JSON ดิบ");
   // trace ตอนนี้เขียนลง agent_audit (agent_trace โดน RLS 403 ใน production)
   assert.ok(c.audit.some((b) => Array.isArray(b) ? b.some((x) => String(x.tool).startsWith("trace:")) : String(b.tool).startsWith("trace:")) || c.audit.length > 0);
 });
