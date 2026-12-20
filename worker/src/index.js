@@ -126,7 +126,7 @@ async function handleButton(interaction, env, ctx) {
   if (op === "dl") {
     return Response.json({ type: 4, data: { content: "⚠️ ระบบใหม่ไม่มีการทำอัตโนมัติ — กด **อนุมัติทันที** เพื่อให้ระบบลงมือ หรือ **ยกเลิก** เพื่อยกเลิกคำขอ", flags: 64 } });
   }
-  if (![["ap", "vt"]].includes(op)) {
+  if (!["ap", "vt"].includes(op)) {
     return Response.json({ type: 4, data: { content: "⚠️ ปุ่มนี้ไม่ทำงานแล้ว (ดูคิวล่าสุดด้วย /actions)", flags: 64 } });
   }
   const cfg = await getConfig(env).catch(() => ({}));
