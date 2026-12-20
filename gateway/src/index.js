@@ -72,7 +72,32 @@ async function fetchBootstrap() {
 
 async function onDispatch(t, d) {
   cache.apply(t, d);
+  // v6: interaction (ปุ่มกด/slash ที่ส่งผ่าน gateway) → ส่งต่อให้ Worker จัดการทันที
+  //   ทำให้ปุ่มทุกปุ่มทำงานได้แม้แอป Discord จะไม่ได้ตั้ง Interactions Endpoint URL ก็ตาม
+  if (t === "INTERACTION_CREATE") {
+    fetch(WORKER_BASE + "/internal/interaction", {
+      method: "POST", headers: { "Content-Type": "application/json", "x-internal-secret": SECRET },
+      body: JSON.stringify(d), signal: AbortSignal.timeout(10000),
+    }).catch((e) => log.error("[interaction]", e.message));
+    return;
+  }
   if (t === "MESSAGE_CREATE" && d.content && !d.author?.bot) await onMessage(d);
+}
+
+// ดึงบริบทบทสนทนาจริงจากช่อง (ข้อความล่าสุดก่อนข้อความนี้) — Discord เก็บอยู่แล้ว
+//   เอามาให้ Worker ใช้ต่อบทสนทนา แทนการเก็บประวัติซ้ำในฐานข้อมูล
+async function channelContext(channelId, beforeId) {
+  try {
+    const msgs = await rest.request("GET", `/channels/${channelId}/messages?limit=12&before=${beforeId}`);
+    if (!Array.isArray(msgs)) return [];
+    return msgs
+      .reverse() // เรียงเวลาเก่า → ใหม่
+      .map((m) => ({ u: String(m.author?.username ?? "?").slice(0, 32), b: !!m.author?.bot, t: String(m.content ?? "").slice(0, 500) }))
+      .filter((m) => m.t.trim());
+  } catch (e) {
+    log.warn("[ctx]", e.message);
+    return [];
+  }
 }
 
 async function onMessage(msg) {
@@ -84,14 +109,16 @@ async function onMessage(msg) {
   seen.add(msg.id); if (seen.size > 50) seen.delete(seen.values().next().value);
   const clean = msg.content.replace(/<@!?[0-9]+>/g, "").trim();
   if (!clean) return;
-  rest.request("POST", `/channels/${msg.channel_id}/typing`).catch(() => {});
+  rest.request("POST", `/channels/${msg.channel_id}/typing").catch(() => {});
   const m = clean.match(/^(ceo|coo|cto|cmo|chro)\b/i);
+  // v6: บริบทบทสนทนาจากข้อความจริงในช่อง (ส่งให้ Worker แทนการดึงประวัติจาก DB)
+  const channelContext = await channelContext(msg.channel_id, msg.id);
   const reply = (content, ref) => rest.request("POST", `/channels/${msg.channel_id}/messages`,
     { content: content.slice(0, 1900), allowed_mentions: { parse: [] }, ...(ref ? { message_reference: { message_id: msg.id } } : {}) }).catch((e) => log.error("[reply]", e.message));
   try {
     const r = await fetch(WORKER_BASE + "/internal/task", {
       method: "POST", headers: { "Content-Type": "application/json", "x-internal-secret": SECRET }, signal: AbortSignal.timeout(40000),
-      body: JSON.stringify({ role: m ? m[1].toLowerCase() : undefined, reply_to: ref ? { message_id: ref.id, content: String(ref.content || "").slice(0, 1500), is_bot: ref.author?.id === me } : undefined, question: clean.replace(/^(ceo|coo|cto|cmo|chro)\b\s*/i, ""), user_id: msg.author.id, username: String(msg.author.username || "").slice(0, 32), channel_id: msg.channel_id, message_id: msg.id }),
+      body: JSON.stringify({ role: m ? m[1].toLowerCase() : undefined, channel_context: channelContext, question: clean.replace(/^(ceo|coo|cto|cmo|chro)\b\s*/i, ""), user_id: msg.author.id, username: String(msg.author.username || "").slice(0, 32), channel_id: msg.channel_id, message_id: msg.id }),
     });
     if (!r.ok) throw new Error("worker " + r.status);
     const out = await r.json();
