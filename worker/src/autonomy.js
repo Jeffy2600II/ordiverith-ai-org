@@ -117,7 +117,7 @@ async function setup(env, cfg) {
 
     await setConfig(env, "guild_id", guildId);
     await setConfig(env, "owner_id", owner);
-    setConfig(env, "bot_id", me.id);
+    await setConfig(env, "bot_id", me.id);
     await setConfig(env, "staff_channel_id", staffChannel);
     await setConfig(env, "setup_error", null);
     await setConfig(env, "setup_done", true);
