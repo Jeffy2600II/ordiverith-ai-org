@@ -29,9 +29,12 @@ Discord/Owner ─► Gateway (Render, Docker) ─► Worker /internal/task
 - **Worker = สมอง**: Planner/Executor, คุมโควตา Groq (key pool ทำแล้ว), ตัวคุมกลางด้วย Durable Object (ถัดไป)
 - **ความปลอดภัย**: `INTERNAL_SECRET` เทียบแบบ timing-safe · เลิกส่ง bot token ผ่าน bootstrap โดยตั้ง `DISCORD_BOT_TOKEN` บน Render · ลดสิทธิ์บอทจาก Administrator
 
-## สถานะการทำ (19 ธ.ค. 2026)
-- gateway v2 (Docker) · engine v2 ใน Worker (`src/v2.js`, owner เท่านั้น, ถอยกลับ v1 ได้) · `agent_trace` ทำแล้ว
-- ยังไม่ทำ: Durable Object คุมโควตา Groq กลาง, Queues/Workflows แทน cron, v2 สำหรับงานที่ AI ริเริ่มเอง
+## สถานะการทำ (20 ธ.ค. 2026 — ระบบความจำใหม่ + ปรับตารางปลุก)
+- gateway v2 (Docker) บน `ordiverith-gateway-v2` (Render) · engine สนทนาธรรมชาติ + native tool-calling ใช้กับทุกงาน
+- **ระบบความจำ 3 ชั้น** (episode/semantic/distill) — ดู `MEMORY.md`
+- cron ทุก 5 นาที (จากเดิมทุก 1 นาที) · รอบตรวจ 5 งาน/วัน เวลาไทยกลางวัน · activity-aware
+- KV `ordiverith-memory` แคชสถานะเซิร์ฟเวอร์ · usage/trace ย้ายไป agent_audit (ตารางเดิมโดน RLS 403)
+- ยังไม่ทำ: Durable Object คุมโควตา Groq กลาง, Queues/Workflows แทน cron
 
 ## ย้ายแบบย้อนกลับได้
 1. สร้าง service ใหม่จาก repo นี้ (Docker) ชื่อ `ordiverith-gateway-v2` — ตัวเก่ายังรันอยู่
