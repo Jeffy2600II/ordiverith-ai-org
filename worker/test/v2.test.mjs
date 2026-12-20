@@ -4,7 +4,7 @@ import { fastPlan, runV2 } from "../src/v2.js";
 
 const STATE = {
   id: "1", name: "Rowings", members: 10,
-  channels: ["10|general|t0|Info", "11|test-1|t0|Lab", "12|test-2|t0|Lab", "13|dup|t0|-", "14|dup|t0|-", "15|staff|t0|-", "99|Lab|t4|-"],
+  channels: ["10|general|t0|Info", "11|test-1|t0|Lab", "12|test-2|t0|Lab", "13|dup|t0|-", "14|dup|t0|-", "15|staff|t0|-", "99|Lab|t4|_"],
   roles: ["200|Member", "201|Old"],
 };
 const ENV = { SUPABASE_URL: "http://sb", SUPABASE_SERVICE_KEY: "k", GATEWAY_URL: "http://gw", INTERNAL_SECRET: "s", GROQ_API_KEY: "g", DISCORD_BOT_TOKEN: "t" };
@@ -21,7 +21,7 @@ function mock({ plan, gwDown = false } = {}) {
     }
     if (u.includes("api.groq.com")) { calls.groq++; return json({ choices: [{ message: plan }], usage: { total_tokens: 500 } }); }
     if (u.startsWith("http://sb/rest/v1/agent_config")) return json([{ key: "guild_id", value: "1" }, { key: "owner_id", value: "42" }, { key: "staff_channel_id", value: "15" }, { key: "bot_id", value: "7" }]);
-    if (u.includes("/agent_pending")) { calls.pending.push(body); return json([{ id: 77 }]); }
+    if (u.includes("/agent_pending")) { if (init.method === "POST") calls.pending.push(body); return json([{ id: 77 }]); }
     if (u.includes("/agent_audit")) { calls.audit.push(body); return json(null, 201); }
     if (u.startsWith("http://sb")) return json([]);
     if (u.includes("discord.com")) { calls.discord.push([u, body]); return new Response(null, { status: 204 }); }
