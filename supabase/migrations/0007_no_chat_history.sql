@@ -17,7 +17,7 @@ delete from public.agent_memory where kind = 'episode';
 -- 2) ล้างคำตอบและประวัติบทสนทนาของงานเก่า (เก็บโครงสร้างงานไว้: id, role, goal, status)
 --    ระบบใหม่ไม่เขียนค่าเหล่านี้อีกแล้ว — แถวเก่าล้างทิ้งเพื่อความสะอาดและพื้นที่
 update public.agent_tasks
-   set history = null,
+   set history = '[]'::jsonb,
        result  = null,
        memorized = true,
        mem_tries = 0
@@ -25,5 +25,5 @@ update public.agent_tasks
 
 -- 3) ตัวช่วยตรวจผลหลังรัน (เลือกรันใน SQL editor ได้)
 -- select kind, count(*) from public.agent_memory group by kind order by kind;
--- select count(*) filter (where result is not null or history is not null) as still_has_text,
+-- select count(*) filter (where result is not null or history <> '[]'::jsonb) as still_has_text,
 --        count(*) as total from public.agent_tasks where status in ('done','failed');
