@@ -490,7 +490,7 @@ const TOOLS = {
     args: { method: "POST|PUT|PATCH|DELETE", path: "เส้นทาง", body: "JSON object (ถ้ามี)" },
     async run(env, a) {
       const method = String(needArg(a, "method")).toUpperCase();
-      if (![["POST", "PUT", "PATCH", "DELETE"]].includes(method)) throw new Error("method ไม่ถูกต้อง");
+      if (!["POST", "PUT", "PATCH", "DELETE"].includes(method)) throw new Error("method ไม่ถูกต้อง");
       const out = await cfApi(env, method, String(needArg(a, "path")), a.body);
       return JSON.stringify(out).slice(0, 1800);
     },
