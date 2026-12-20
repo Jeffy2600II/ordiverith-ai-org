@@ -1,4 +1,4 @@
-// worker/src/index.js — จุดเข้า Worker (v4: reply chain + bind + ไม่ใช้ ai_logs แล้ว)
+// worker/src/index.js — จุดเข้า Worker (v5: ปุ่มอนุมัติ GUI + /approve + /actions อ่านง่าย + Output Gate)
 import { verifyDiscordSignature } from "./verify.js";
 import { selfTest } from "./models.js";
 import { resolveRole } from "./prompts.js";
@@ -7,6 +7,9 @@ import { sb, getConfig } from "./db.js";
 import { processTask } from "./agent.js";
 import { tick } from "./autonomy.js";
 import { GATEWAY_CODE } from "./gateway_code.js";
+import { guardedExec } from "./guard.js";
+import { describePendingRow } from "./approval.js";
+import { describeAction, safeText } from "./outguard.js";
 
 // ───────── สร้างโซ่บทสนทนาจากข้อความที่ผู้ใช้ reply ถึงข้อความบอท ─────────
 async function buildReplyChain(env, rt) {
@@ -106,8 +109,61 @@ async function handleInteraction(request, env, ctx, rawBody) {
   }
   const interaction = JSON.parse(rawBody);
   if (interaction.type === 1) return Response.json({ type: 1 });
+  if (interaction.type === 3) return handleButton(interaction, env, ctx); // ปุ่มอนุมัติ GUI
   if (interaction.type !== 2) return new Response("Unhandled interaction type", { status: 400 });
   return handleCommand(interaction, env, ctx);
+}
+
+// ───────── ปุ่มอนุมัติ (custom_id = "ap:<id>" อนุมัติ | "vt:<id>" ยกเลิก) ─────────
+// ระบบใหม่ 21 ธ.ค. 2026: ไม่มีการทำอัตโนมัติ — รอจนกว่า owner จะกดปุ่มเท่านั้น (ปุ่ม dl: เดิมถูกยกเลิก)
+async function handleButton(interaction, env, ctx) {
+  const [op, idStr] = String(interaction.data?.custom_id ?? "").split(":");
+  const id = Number(idStr);
+  const userId = interaction.member?.user?.id ?? interaction.user?.id;
+  if (!Number.isFinite(id) || !Number(idStr)) {
+    return Response.json({ type: 4, data: { content: "⚠️ ปุ่มนี้ไม่ทำงานแล้ว (ดูคิวล่าสุดด้วย /actions)", flags: 64 } });
+  }
+  if (op === "dl") {
+    return Response.json({ type: 4, data: { content: "⚠️ ระบบใหม่ไม่มีการทำอัตโนมัติ — กด **อนุมัติทันที** เพื่อให้ระบบลงมือ หรือ **ยกเลิก** เพื่อยกเลิกคำขอ", flags: 64 } });
+  }
+  if (![["ap", "vt"]].includes(op)) {
+    return Response.json({ type: 4, data: { content: "⚠️ ปุ่มนี้ไม่ทำงานแล้ว (ดูคิวล่าสุดด้วย /actions)", flags: 64 } });
+  }
+  const cfg = await getConfig(env).catch(() => ({}));
+  if (userId !== cfg.owner_id) {
+    return Response.json({ type: 4, data: { content: "⚠️ ปุ่มนี้สำหรับ owner เท่านั้น", flags: 64 } });
+  }
+  const row = (await sb(env, "GET", `agent_pending?id=eq.${id}&select=id,role,tool,args,execute_after,status&limit=1`).catch(() => null))?.[0];
+  if (!row || row.status !== "pending") {
+    return Response.json({ type: 7, data: { content: `การ์ด #${id} นี้จบสถานะไปแล้ว${row ? ` (${row.status})` : " (ไม่พบ)"} — ดูคิวล่าสุดด้วย /actions`, components: [] } });
+  }
+  const actionText = describeAction(row.tool, row.args);
+
+  if (op === "vt") {
+    const updated = await sb(env, "PATCH", `agent_pending?id=eq.${id}&status=eq.pending`, { status: "vetoed", result: "vetoed by owner (ปุ่ม)" }).catch(() => null);
+    return Response.json({ type: 7, data: { content: updated?.length ? `🛑 **ยกเลิกแล้ว** — ${actionText}\nยกเลิกโดย owner ผ่านปุ่ม` : `ไม่พบรายการ #${id} ที่รออนุมัติอยู่`, components: [] } });
+  }
+
+  // ap = อนุมัติทันที: ตอบรับก่อน (กัน timeout 3 วินาที) แล้วทำงานเบื้องหลัง แล้วอัปเดตข้อความเดิม
+  ctx.waitUntil((async () => {
+    const r = await runPendingNow(env, id);
+    await editOriginal(env, interaction.token, r.text).catch(() => {});
+  })());
+  return Response.json({ type: 6 }); // DEFERRED_UPDATE_MESSAGE
+}
+
+// อนุมัติและทำทันที (ใช้ร่วมกันทั้งปุ่ม ap: และคำสั่ง /approve) → คืนข้อความผลลัพธ์
+async function runPendingNow(env, id) {
+  const claimed = await sb(env, "PATCH", `agent_pending?id=eq.${Number(id)}&status=eq.pending`, { status: "running" }).catch(() => null);
+  if (!claimed?.length) return { ok: false, text: `ไม่พบรายการ #${id} ที่รออนุมัติอยู่` };
+  const item = claimed[0];
+  const result = await guardedExec(env, item.role, item.tool, item.args, { trusted: true, fromQueue: true });
+  const failed = String(result).startsWith("ผิดพลาด");
+  await sb(env, "PATCH", `agent_pending?id=eq.${item.id}`, { status: failed ? "failed" : "done", result: String(result).slice(0, 500) }, "return=minimal").catch(() => {});
+  return {
+    ok: !failed,
+    text: `${failed ? "❌" : "✅"} **${failed ? "อนุมัติแล้วแต่ทำไม่สำเร็จ" : "อนุมัติและทำเรียบร้อย"}** — ${describeAction(item.tool, item.args)}\nผลลัพธ์: ${String(result).slice(0, 300)}`,
+  };
 }
 
 async function handleCommand(interaction, env, ctx) {
@@ -167,13 +223,21 @@ async function handleCommand(interaction, env, ctx) {
     case "actions": {
       const cfg = await getConfig(env).catch(() => ({}));
       if (userId !== cfg.owner_id) return ephemeral("เฉพาะ owner เท่านั้น");
-      const rows = (await sb(env, "GET", "agent_pending?status=eq.pending&select=id,role,tool,args,execute_after&order=id.asc&limit=15").catch(() => [])) ?? [];
+      const rows = (await sb(env, "GET", "agent_pending?status=eq.pending&select=id,role,tool,args,execute_after,created_at&order=id.asc&limit=15").catch(() => [])) ?? [];
       return visible(
         rows.length
-          ? `**⏳ คิวงานเสี่ยงสูง**\n` +
-            rows.map((r) => `#${r.id} ${r.role.toUpperCase()} \`${r.tool}\` ${JSON.stringify(r.args).slice(0, 120)} — <t:${Math.floor(new Date(r.execute_after).getTime() / 1e3)}:R>`).join("\n")
-          : "ไม่มีรายการในคิว"
+          ? `**⏳ รายการรออนุมัติ** — ระบบจะไม่ทำอัตโนมัติ ต้องกดปุ่มในการ์ด หรือ /approve · /veto เท่านั้น\n` + rows.map((r) => describePendingRow(r)).join("\n")
+          : "ไม่มีรายการรออนุมัติ"
       );
+    }
+    case "approve": {
+      const cfg = await getConfig(env).catch(() => ({}));
+      if (userId !== cfg.owner_id) return ephemeral("เฉพาะ owner เท่านั้น");
+      ctx.waitUntil((async () => {
+        const r = await runPendingNow(env, Number(options.id));
+        await editOriginal(env, interaction.token, r.text).catch(() => {});
+      })());
+      return Response.json({ type: 5 });
     }
     case "veto": {
       const cfg = await getConfig(env).catch(() => ({}));
