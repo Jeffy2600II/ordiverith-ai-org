@@ -76,9 +76,9 @@ function jsonBlockToReadable(s) {
 
 // ───────── ตาราง markdown → bullet (Discord แสดงตารางไม่ได้) ─────────
 function tableToBullets(text) {
-  return text.replace(/(^\|.\|\s*$\n?)+/gm, (block) => {
+  return text.replace(/(^\|.+\|\s*$\n?)+/gm, (block) => {
     const rows = block.trim().split("\n").filter((r) => r.trim());
-    if (!rows.some((r) => /^\|[\s:|-]+\|$/.test(r.trim()))) return block; // ไม่มีแถวคั่น = ไม่ใช่ตาราง
+    if (!rows.some((r) => /^\|[\s:|-]+\|$/.test(r.trim()))) return block; // ไม่มีแตรวคั่น = ไม่ใช่ตาราง
     const out = [];
     for (const r of rows) {
       if (/^\|[\s:|-]+\|$/.test(r.trim())) continue;
@@ -137,13 +137,13 @@ function guardOut(text, { maxLen = MAX_LEN } = {}) {
 
   // 6) @everyone/@here → แทรก zero-width กันพิง (กันแม้ allowed_mentions พลาด)
   if (/@(everyone|here)/i.test(out)) {
-    out = out.replace(/@(everyone|here)/gi, "​$1");
+    out = out.replace(/@(everyone|here)/gi, "\u200b$1");
     notes.push("de-ping");
   }
 
   // 7) ความยาว
   if (out.length > maxLen) {
-    out = out.slice(0, maxLen - 1) + "…";
+    out = out.slice(0, maxLen - 1) + "\u2026";
     notes.push("trim");
   }
 
