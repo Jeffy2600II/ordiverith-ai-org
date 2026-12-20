@@ -1,5 +1,5 @@
 import { trim as _ } from "./util.js";
-import { getConfig, setConfig, sb } from "./db.js";
+import { getConfig, setConfig, sb, audit } from "./db.js";
 let LIVE_CFG = {};
 
 const TIMEOUT_MS = 15e3; // ต่อการเรียกครั้งเดียว
@@ -155,11 +155,13 @@ async function selfTest(env) {
   return out;
 }
 
-// ลำดับโมเดล Groq ที่ใช้ได้จริง (ตรวจแล้ว 19/12/2026)
-// - gpt-oss-120b: ตอบจริงหลายงาน — ตัวหลัก
+// ลำดับโมเดล Groq ที่ใช้ได้จริง (ตรวจกับ /models ของบัญชี 20/12/2026)
+// - gpt-oss-120b: ตัวหลัก
+// - qwen/qwen3.8-27b: สำรองเมื่อ 120b โดน rate limit ทั้งสอง key
 // - gpt-oss-20b: ตัดออก — ตอบ 400 "model called a tool" ทุกครั้งบน Groq (พฤติกรรมโมเดล ไม่ใช่ config)
 const GROQ_MODELS = [
   "openai/gpt-oss-120b",
+  "qwen/qwen3.8-27b",
 ];
 
 const GROQ_LIMIT = new Map(); // model -> { rem, resetAt, need } อ่านจาก header x-ratelimit-*
@@ -179,16 +181,11 @@ function parseDur(s) {
 function sleep(ms) { return new Promise((res) => setTimeout(res, ms)); }
 
 async function recordUsage(env, modelName, tokens, isErr) {
+    // agent_usage เข้าไม่ได้ด้วย key ปัจจุบัน (RLS) — บันทึกลง agent_audit แทน
+    // รูปแบบ: role=system, tool=model:<ชื่อ>, result="tokens=N" — ดูสถิติได้ด้วย db_select
     try {
-      const day = new Date().toISOString().slice(0, 10);
-      const cur = (await sb(env, "GET", `agent_usage?day=eq.${day}&model=eq.${encodeURIComponent(modelName)}&select=calls,tokens,errors`))?.[0] || { calls: 0, tokens: 0, errors: 0 };
-      await sb(env, "POST", "agent_usage?on_conflict=day,model", {
-        day, model: modelName,
-        calls: Number(cur.calls) + (isErr ? 0 : 1),
-        tokens: Number(cur.tokens) + (tokens || 0),
-        errors: Number(cur.errors) + (isErr ? 1 : 0),
-      }, "resolution=merge-duplicates,return=minimal");
-    } catch (e) { console.error("usage log failed:", e.message); }
+      await audit(env, "system", `model:${modelName}`, { tokens: tokens || 0 }, !isErr, isErr ? `error tokens=${tokens || 0}` : `tokens=${tokens || 0}`);
+    } catch (e) { /* บันทึกไม่ได้ไม่ให้กระทบงานหลัก */ }
   }
 
 
@@ -361,7 +358,7 @@ async function recordUsage(env, modelName, tokens, isErr) {
       }
       throw new Error(lastErr);
     }
-  
+
 
 function geminiProvider(env, model = {}) {
   return {
@@ -446,7 +443,7 @@ async function toolChat(env, { system, messages, tools, maxTokens = 2000 }) {
   const extra = String(LIVE_CFG.groq_models || "").split(",").map((x) => x.trim()).filter(Boolean);
   let avail = [];
   try { avail = Array.isArray(LIVE_CFG.groq_available) ? LIVE_CFG.groq_available : JSON.parse(LIVE_CFG.groq_available || "[]"); } catch {}
-  const models = [...new Set([...GROQ_MODELS, ...extra, ...GROQ_PREFERRED.filter((x) => avail.includes(x))])];
+  const models = [...new Set([...GROQ_MODELS, ...extra, ...GROQ_PREFERRED.filter((x) => avail.includes(x)])];
   const attempts = [];
   for (const modelName of models) {
     const short = modelName.split("/").pop();
@@ -487,4 +484,3 @@ export {
   selfTest,
   refreshGroqModels,
 };
-
