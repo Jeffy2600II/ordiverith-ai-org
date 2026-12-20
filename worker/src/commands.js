@@ -1,2 +1,28 @@
-const n="v2",o=[{name:"ceo",value:"ceo"},{name:"coo",value:"coo"},{name:"cto",value:"cto"},{name:"cmo",value:"cmo"},{name:"chro",value:"chro"}],t=[{name:"ask",description:"ถาม/สั่งงานทีมผู้บริหาร AI ของ ORDIVERITH",options:[{name:"question",description:"คำถามหรืองานที่ต้องการ",type:3,required:!0},{name:"role",description:"เลือกตำแหน่ง (ค่าเริ่มต้น: CEO)",type:3,required:!1,choices:o.map(e=>({name:e.name.toUpperCase(),value:e.value}))}]},{name:"briefing",description:"📋 ดูสรุปคำถาม/กิจกรรมล่าสุด 7 วัน"},{name:"status",description:"🟢 ตรวจสถานะระบบ AI C-Suite"},{name:"actions",description:"⏳ ดูรายการงานเสี่ยงสูงที่อยู่ในคิว (owner)"},{name:"veto",description:"🛑 ยกเลิกรายการในคิว (owner)",options:[{name:"id",description:"หมายเลขรายการ",type:4,required:!0}]}];export{t as COMMANDS,n as COMMANDS_VERSION,o as ROLES};
+// worker/src/commands.js — slash commands (v3: เพิ่ม /approve อนุมัติผ่านคำสั่ง นอกเหนือจากปุ่ม GUI)
+const COMMANDS_VERSION = "v3";
 
+const ROLES = [
+  { name: "ceo", value: "ceo" },
+  { name: "coo", value: "coo" },
+  { name: "cto", value: "cto" },
+  { name: "cmo", value: "cmo" },
+  { name: "chro", value: "chro" },
+];
+
+const COMMANDS = [
+  {
+    name: "ask",
+    description: "ถาม/สั่งงานทีมผู้บริหาร AI ของ ORDIVERITH",
+    options: [
+      { name: "question", description: "คำถามหรืองานที่ต้องการ", type: 3, required: true },
+      { name: "role", description: "เลือกตำแหน่ง (ค่าเริ่มต้น: CEO)", type: 3, required: false, choices: ROLES.map((r) => ({ name: r.name.toUpperCase(), value: r.value })) },
+    ],
+  },
+  { name: "briefing", description: "📋 ดูสรุปคำถาม/กิจกรรมล่าสุด 7 วัน" },
+  { name: "status", description: "🟢 ตรวจสถานะระบบ AI C-Suite" },
+  { name: "actions", description: "⏳ ดูรายการงานเสี่ยงสูงที่รออนุมัติ (owner)" },
+  { name: "veto", description: "🛑 ยกเลิกรายการที่รออนุมัติ (owner)", options: [{ name: "id", description: "หมายเลขรายการ", type: 4, required: true }] },
+  { name: "approve", description: "✅ อนุมัติรายการในคิวให้ทำทันที (owner)", options: [{ name: "id", description: "หมายเลขรายการ", type: 4, required: true }] },
+];
+
+export { COMMANDS, COMMANDS_VERSION, ROLES };
