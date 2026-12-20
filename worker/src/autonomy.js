@@ -204,7 +204,7 @@ async function heartbeat(env, time) {
   }
 
   // keep-alive Supabase ชั่วโมงละครั้ง
-  if (minute === 3) await pingSupabase();
+  if (minute === 3) await pingSupabase(env);
 }
 
 export { tick };
