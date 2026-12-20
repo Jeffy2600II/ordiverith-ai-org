@@ -7,8 +7,9 @@ import { dc } from "./dc.js";
 import { PERSONAS } from "./prompts.js";
 import { TOOLS, postStaff } from "./tools.js";
 import { toolChat } from "./models.js";
+import { createPending } from "./approval.js";
+import { describeAction } from "./outguard.js";
 
-const QUEUE_DELAY_MIN = 20;
 const GATEWAY_TIMEOUT_MS = 25e3;
 const STATE_CACHE_TTL = 300; // วินาที — สถานะเซิร์ฟเวอร์ถือว่าสด 5 นาที
 
@@ -30,7 +31,14 @@ const GW_OP = {
 const LOCAL_TOOLS = ["note_write", "memory_search", "notify_staff", "delegate"];
 const PLANNER_TOOLS = [...Object.keys(GW_OP), ...LOCAL_TOOLS];
 
-const norm = (s) => String(s ?? "").toLowerCase().replace(/[^0-9a-z\u0e00-\u0e7f]/g, "");
+// normalize แบบปลอดภัย: เก็บขีด hyphen ไว้ (เดิมตัดทิ้งทำให้ "🏆│x" กับ "🏂│x" กลายเป็นชื่อเดียวกัน = ลบผิดช่องได้)
+const norm = (s) => String(s ?? "")
+  .toLowerCase()
+  .replace(/[\u2010-\u2015\u2043\u2212]/g, "-")
+  .replace(/[^0-9a-z\u0e00-\u0e7f-]/g, "")
+  .replace(/-{2,}/g, "-").replace(/^-+|-+$/g, "");
+// มีอักขระตกแต่ง (emoji, │, ・) = ผู้ใช้ระบุช่องแบบเจาะจง — ถ้าไม่ตรงเป๊ะคือคนละช่อง ห้ามเลือกแทน
+const DECOR_RE = /[^0-9a-z\u0e00-\u0e7f-]/i;
 const isHigh = (name) => TOOLS[name]?.risk === "high";
 
 // ───────── เรียก gateway (Render) ─────────
@@ -54,10 +62,13 @@ const parseRow = (row, kind) => {
 };
 
 // ───────── สถานะเซิร์ฟเวอร์: KV cache → gateway → Discord REST ─────────
-async function loadState(env, cfg) {
+// fresh=true → ข้ามแคช ดึงสดเสมอ (ใช้ก่อน/หลังการลบช่อง เพื่อไม่ให้ "บอกไม่เจอทั้งที่ช่องยังอยู่")
+async function loadState(env, cfg, { fresh = false } = {}) {
   const cacheKey = `state:${cfg.guild_id}`;
+  // 0) ล้างแคชเมื่อขอสด
+  if (fresh && env.KV) await env.KV.delete(cacheKey).catch(() => {});
   // 1) KV cache (ถ้ามีและสดพอ) — เร็วและไม่ต้องปลุก Render
-  if (env.KV) {
+  if (!fresh && env.KV) {
     try {
       const hit = await env.KV.get(cacheKey, "json");
       if (hit && Date.now() - hit.at < STATE_CACHE_TTL * 1000 && hit.state) return hit.state;
@@ -117,6 +128,11 @@ function cleanRefs(s) {
   x = x.replace(/\s+(?:(?:ทั้งหมด|ให้หน่อย|ให้ด้วย|หน่อย|ด้วย|เลย|นะครับ|นะคะ|นะ|ครับ|ค่ะ|ให้|ที)\s*)+$/, "");
   return x.trim();
 }
+// ค้นช่องจากสถานะที่ให้มา — กฎความปลอดภัย (บทเรียน 🏆/🏂 referral-challenge 21 ธ.ค. 2026):
+//   · id → ตรวจว่ามีจริง
+//   · ชื่อตรงเป๊ะ → ใช้ได้
+//   · ผู้สั่งใส่ decoration (emoji/│) มาเองแต่ไม่ตรงเป๊ะ → คนละช่อง ห้ามเลือกแทน → คืน [] (ให้ตกไปทางโมเดลซึ่งจะได้รายชื่อคล้ายจาก resolver ใหม่)
+//   · ไม่มี decoration + normalize แล้วตรงกัน → ใช้ได้เฉพาะเมื่อผลลัพธ์เดียว (ซ้ำหลายช่อง = กำกวม ห้ามเดา)
 function resolveChannelsAll(st, ref, allMode) {
   const id = String(ref).replace(/[<#>]/g, "");
   if (/^\d{15,25}$/.test(id)) {
@@ -128,7 +144,10 @@ function resolveChannelsAll(st, ref, allMode) {
   const n = norm(id);
   if (!n) return [];
   const eq = st.channels.filter((c) => norm(c.name) === n);
-  if (eq.length || !allMode || n.length < 8) return eq;
+  const askedDecorated = DECOR_RE.test(id.replace(/\s+/g, ""));
+  if (askedDecorated) return []; // ระบุ decoration มาเองแต่ไม่ตรงเป๊ะ = ห้ามเลือกช่องอื่นแทนเด็ดขาด
+  if (eq.length === 1) return eq;
+  if (eq.length > 1 || !allMode || n.length < 8) return []; // กำกวม/ไม่ใช่โหมดทั้งหมด = ให้โมเดลคิดต่อ
   // โหมด "ทั้งหมด": ชื่อยาวพอจะเป็นแกนหลัก — จับทุกช่องที่มีแกนนี้ (เช่น "ลบช่อง challenge ทั้งหมด")
   return st.channels.filter((c) => c.type !== "t4" && norm(c.name).includes(n));
 }
@@ -146,11 +165,11 @@ function fastPlan(goal, st) {
   return targets.map((c) => ({ name: "discord_delete_channel", args: { channel: c.id, reason: "owner สั่งลบ" }, label: `#${c.name}` }));
 }
 
-// ตรวจซ้ำหลังลบ: ช่องหายจริงไหม + มีชื่อคล้ายที่ยังเหลืออยู่ไหม
+// ตรวจซ้ำหลังลบ: ช่องหายจริงไหม + มีชื่อคล้ายที่ยังเหลืออยู่ไหม (ใช้สถานะสดเสมอ)
 async function verifyDeletes(env, cfg, st, calls) {
   const ids = calls.filter((c) => c.name === "discord_delete_channel").map((c) => String(c.args?.channel ?? "").replace(/[<#>]/g, ""));
   if (!ids.length) return "";
-  const st2 = await loadState(env, cfg);
+  const st2 = await loadState(env, cfg, { fresh: true });
   const gone = st.channels.filter((c) => ids.includes(c.id));
   const left = st2.channels.filter((c) => ids.includes(c.id));
   const cores = [...new Set(gone.map((c) => norm(c.name)).filter((n) => n.length >= 6))];
@@ -218,10 +237,9 @@ function explicitlyAsked(goal, call, st) {
 }
 
 async function queueHigh(env, role, call, label) {
-  const after = new Date(Date.now() + QUEUE_DELAY_MIN * 6e4).toISOString();
-  const id = (await sb(env, "POST", "agent_pending", { role, tool: call.name, args: call.args, reason: String(call.args.reason ?? "").slice(0, 300), execute_after: after }))?.[0]?.id;
-  await postStaff(env, `⏳ **${role.toUpperCase()}** (v2) ขอ \`${call.name}\` ${label} — เป้าหมายไม่ได้ระบุตรงๆ ในคำสั่ง จึงเข้าคิว ${QUEUE_DELAY_MIN} นาที · ยกเลิกได้ด้วย \`/veto id:${id}\``).catch(() => {});
-  return `⏳ เข้าคิว #${id} ${label} (เป้าหมายไม่ได้ระบุตรงๆ — ทำอัตโนมัติใน ${QUEUE_DELAY_MIN} นาที ยกเลิกด้วย /veto id:${id})`;
+  // AI (planner) ริเริ่มเองและเป้าหมายไม่ได้ระบุตรงในคำสั่ง → ขออนุมัติผ่านการ์ด GUI ปุ่มกด แล้วรอเท่านั้น
+  const { id } = await createPending(env, { role, tool: call.name, args: call.args ?? {}, reason: call.args?.reason, sourceLabel: `v2 planner — เป้าหมายไม่ได้ระบุตรงในคำสั่ง (${label})` });
+  return `⏳ ขออนุมัติแล้ว #${id} — ${describeAction(call.name, call.args)} (${label})\nการ์ดอนุมัติอยู่ช่อง staff — ระบบจะรอจนกว่า owner จะกดอนุมัติ (ไม่มีการทำอัตโนมัติ)`;
 }
 
 async function execLocal(env, role, call, taskId) {
@@ -234,9 +252,8 @@ async function execLocal(env, role, call, taskId) {
 async function executeCalls(env, { role, goal, calls, cfg, st, taskId, direct }) {
   const lines = [];
   const trace = [];
-  const gwBatch = [];
+  let gwBatch = [];
   const outcomes = new Array(calls.length);
-
   for (const [i, call] of calls.entries()) {
     const t = TOOLS[call.name];
     const label = call.label ?? labelOf(call, st);
@@ -250,6 +267,23 @@ async function executeCalls(env, { role, goal, calls, cfg, st, taskId, direct })
 
   if (gwBatch.length) {
     const t0 = Date.now();
+    // ก่อนลงมือแก้โครงสร้างช่อง: ยืนยันเป้าหมายกับสถานะสดอีกครั้ง (กันแคชเก่าทำให้เลือกผิด/อ้างว่าไม่มี)
+    const touchesChannels = gwBatch.some((b) => ["discord_delete_channel", "discord_edit_channel"].includes(b.call.name));
+    let freshSt = st;
+    if (touchesChannels) {
+      try { freshSt = await loadState(env, cfg, { fresh: true }); } catch { freshSt = st; }
+      for (const b of gwBatch) {
+        if (b.call.name !== "discord_delete_channel" && b.call.name !== "discord_edit_channel") continue;
+        const ref = String(b.call.args?.channel ?? "").replace(/[<#>]/g, "");
+        if (!/^\d{15,25}$/.test(ref)) continue; // gateway จะ resolve เอง (exact-only ปลอดภัย)
+        if (!freshSt.channels.some((c) => c.id === ref)) {
+          outcomes[b.idx] = { ok: false, text: `❌ ${opTh(b.call.name)} ${b.label} — ช่อง id ${ref} ไม่มีอยู่จริงตอนตรวจสด (อาจถูกลบไปแล้ว) ข้ามการลงมือ` };
+          b.skip = true;
+        }
+      }
+      gwBatch = gwBatch.filter((b) => !b.skip);
+      if (!gwBatch.length) { for (const o of outcomes) if (o) lines.push(o.text); return { lines, trace, allOk: false }; }
+    }
     let results;
     try {
       const body = { guild_id: cfg.guild_id, owner_id: cfg.owner_id, bot_id: cfg.bot_id, protected_ids: await protectedIds(env, cfg), actions: gwBatch.map((b, n) => ({ id: n, op: GW_OP[b.call.name], args: b.call.args })) };
@@ -272,6 +306,8 @@ async function executeCalls(env, { role, goal, calls, cfg, st, taskId, direct })
     });
     trace.push({ kind: "discord", name: "exec_batch", ok: results.every((r) => r.ok), ms: Date.now() - t0, detail: { n: gwBatch.length } });
     for (const [n, b] of gwBatch.entries()) audit(env, role, b.call.name, b.call.args, !!results[n]?.ok, results[n]?.result ?? results[n]?.error ?? "").catch(() => {});
+    // แก้โครงสร้างช่องแล้ว → ล้างแคชสถานะทันที เพื่อไม่ให้รอบถัดไปเห็นข้อมูลเก่า
+    if (touchesChannels && env.KV) await env.KV.delete(`state:${cfg.guild_id}`).catch(() => {});
   }
 
   for (const [i, call] of calls.entries()) {
@@ -326,11 +362,19 @@ async function runV2(env, task, { fastOnly = false } = {}) {
   try { st = await loadState(env, cfg); } catch (e) { return { fallback: true, error: "โหลดสถานะเซิร์ฟเวอร์ไม่ได้: " + e.message }; }
   trace.push({ kind: "discord", name: "state:" + st.source, ok: true, ms: Date.now() - t0 });
 
-  // 1) ทางลัด — ไม่ผ่านโมเดล
+  // 1) ทางลัด — ไม่ผ่านโมเดล (ยืนยันเป้าหมายกับสถานะสดก่อนเสมอ)
   const fast = fastPlan(goal, st);
   if (fast) {
-    const ex = await executeCalls(env, { role, goal, calls: fast, cfg, st, taskId: task.id, direct: true });
-    const vx = await verifyDeletes(env, cfg, st, fast).catch(() => "");
+    let stFresh = st;
+    try { stFresh = await loadState(env, cfg, { fresh: true }); } catch {}
+    const stillThere = fast.filter((c) => stFresh.channels.some((x) => x.id === String(c.args.channel).replace(/[<#>]/g, "")));
+    if (stillThere.length !== fast.length) {
+      // บางช่องหายไปจากสถานะสด (ถูกลบไปแล้ว/แคชเก่า) → อย่าลบอะไรเลย ให้ตอบตามจริง
+      const gone = fast.length - stillThere.length;
+      return { done: true, text: `⚠️ ตรวจสดจาก Discord แล้วพบว่า ${gone} จาก ${fast.length} ช่องที่ระบุ ไม่มีอยู่จริงตอนนี้ (อาจถูกลบไปก่อนหน้านี้) — ยังไม่ได้ลบอะไรทั้งสิ้น ใช้ discord_list_channels ดูรายชื่อล่าสุด หรือระบุ id ใหม่`.slice(0, 1800) };
+    }
+    const ex = await executeCalls(env, { role, goal, calls: fast, cfg, st: stFresh, taskId: task.id, direct: true });
+    const vx = await verifyDeletes(env, cfg, stFresh, fast).catch(() => "");
     trace.push({ kind: "plan", name: "fast-path", ok: true, ms: 0, detail: { n: fast.length } }, ...ex.trace, { kind: "model", name: "total", ok: ex.allOk, ms: Date.now() - t0 });
     await writeTrace(env, task.id, trace);
     return { done: true, text: (ex.lines.join("\n") + vx).slice(0, 1800) };
