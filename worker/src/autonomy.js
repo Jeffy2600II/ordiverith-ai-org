@@ -16,6 +16,7 @@ import { sb, getConfig, setConfig } from "./db.js";
 import { dc } from "./dc.js";
 import { COMMANDS, COMMANDS_VERSION } from "./commands.js";
 import { processTask } from "./agent.js";
+import { processMeetingTask } from "./meetings.js";
 import { postStaff } from "./guard.js";
 import { pingSupabase } from "./supabase.js";
 import { refreshGroqModels } from "./models.js";
@@ -53,31 +54,38 @@ async function tick(env, now = Date.now()) {
   await researchTick(env, time).catch((err) => console.error("research failed:", err.message));
 
   // ประมวลผลงาน open (เรียง owner ก่อน — ตอบคนจริงให้เร็วที่สุด)
+  // v6: งาน source='meeting' = ที่ประชุมลงมติ (ถามความเห็น 5 ตำแหน่ง) — แยกเส้นทางจากงานสนทนา
   const nowIso = new Date().toISOString();
   const open = await sb(env, "GET",
-    `agent_tasks?status=eq.open&and=(or(locked_until.is.null,locked_until.lt.${encodeURIComponent(nowIso)}),or(not_before.is.null,not_before.lt.${encodeURIComponent(nowIso)}))&select=id&order=source.desc,id.asc&limit=3`
+    `agent_tasks?status=eq.open&and=(or(locked_until.is.null,locked_until.lt.${encodeURIComponent(nowIso)}),or(not_before.is.null,not_before.lt.${encodeURIComponent(nowIso)}))&select=id,source&order=source.desc,id.asc&limit=3`
   ).catch(() => []);
-  for (const task of open ?? []) await processTask(env, task.id, { budgetMs: 6e4 });
+  for (const task of open ?? []) {
+    if (task.source === "meeting") {
+      // ที่ประชุม: ล็อกงานกันซ้ำ แล้วถามความเห็นครบ 5 ตำแหน่ง + ลงมติ + การ์ดผล
+      const claimed = (await sb(env, "PATCH", `agent_tasks?id=eq.${task.id}&status=eq.open`, { locked_until: new Date(Date.now() + 120e3).toISOString() }, "return=representation"))?.[0];
+      if (claimed) {
+        const r = await processMeetingTask(env, claimed).catch((e) => ({ done: true, text: `ที่ประชุมล้มเหลว: ${e.message}` }));
+        await sb(env, "PATCH", `agent_tasks?id=eq.${task.id}`, { status: "done", result: String(r.text ?? "").slice(0, 500), locked_until: null, history: [] }, "return=minimal").catch(() => {});
+      }
+    } else {
+      await processTask(env, task.id, { budgetMs: 6e4 });
+    }
+  }
 
   await nightlyJob(env, time).catch((err) => console.error("nightly failed:", err.message));
 }
 
-// ───────── งานบ้านกลางคืน: กลั่นความจำ (บีบอัด episode → ข้อเท็จจริง) ─────────
+// ───────── งานบ้านกลางคืน: รวมโน้ตเก่าเป็นสรุป + ล้างความจำหมดอายุ + สำรองสมอง ─────────
+// v6: ไม่มีการกลั่น episode อีกต่อไป (เราไม่เก็บบทสนทนาของผู้ใช้แล้ว — ดูได้ใน Discord)
 async function nightlyJob(env, time) {
   if (time.getUTCHours() !== 20) return; // 03:00 ไทย
   const cfg = await getConfig(env, true).catch(() => ({}));
   const last = cfg.mem_last_nightly ? Date.parse(cfg.mem_last_nightly) : 0;
   if (last && Date.now() - last < 20 * 36e5) return;
   await setConfig(env, "mem_last_nightly", new Date().toISOString());
-  const out = await nightlyMaintenance(env);
-  // สำรอง "สมอง" (config + งาน + audit + ความจำทั้งหมด) ไป KV/R2 ทุกคืน — เก็บย้อนหลัง 7 วัน
+  await nightlyMaintenance(env);
+  // สำรอง "สมอง" (config + สถานะงาน + ความจำทั้งหมด) ไป KV/R2 ทุกคืน — เก็บย้อนหลัง 7 วัน
   await backupMemory(env).catch((err) => console.error("backup failed:", err.message));
-  // บีบประวัติบทสนทนาของงานเก่า (เก็บ result ไว้ใช้ทำ reply chain)
-  const iso = encodeURIComponent(new Date(Date.now() - 7 * 864e5).toISOString());
-  await sb(env, "PATCH", `agent_tasks?status=in.(done,failed)&created_at=lt.${iso}&steps=gt.0`, { history: [] }, "return=minimal").catch(() => {});
-  if (out?.distill?.distilled) {
-    await postStaff(env, `🧠 ระบบความจำ: กลั่นบทสนทนาเก่าเป็น ${out.distill.distilled} ข้อเท็จจริง (ลบ episode ต้นฉบับ ${out.distill.removed ?? 0} รายการ) เพื่อประหยัดพื้นที่`).catch(() => {});
-  }
 }
 
 // ───────── setup ครั้งแรก (เดิม) ─────────
