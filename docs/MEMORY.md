@@ -47,7 +47,8 @@ AI ทีม C-Suite ต้อง "จำได้" แบบผู้ช่ว�
 ## RPC ทั้งชุด (SECURITY DEFINER — ใช้แทนการแตะตารางตรงๆ)
 `mem_remember` เขียน · `mem_recall` ค้น+กรองสิทธิ์ · `mem_get` ดึงด้วย key ·
 `mem_episodes` episode ล่าสุดของ user · `mem_old_episodes` episode แก่พอกลั่น ·
-`mem_delete_ids` ลบเป็นชุด · `mem_maintain` / `mem_trim` เก็บงานบ้าน
+`mem_delete_ids` ลบเป็นชุด · `mem_maintain` / `mem_trim` เก็บงานบ้าน ·
+`mem_dump` สำรองครบทุกแถว (0005 — optional)
 
 ## เครื่องมือที่ AI ใช้เขียน/ค้นความจำ
 - `note_write(key, value, shared?)` — เดิมเขียน agent_notes ตอนนี้เขียน agent_memory (shared=true = ความจำกลาง)
@@ -58,6 +59,13 @@ AI ทีม C-Suite ต้อง "จำได้" แบบผู้ช่ว�
 - `agent_notes` — โน้ตแบบเก่า → ย้ายเข้า agent_memory หมดแล้ว
 - `agent_usage` — เขียนไม่ได้ (RLS) → สถิติโมเดลบันทึกลง agent_audit (tool=`model:ชื่อ`)
 - `agent_trace` — เขียนไม่ได้ (RLS) → trace บันทึกลง agent_audit (tool=`trace:...`)
+
+## สำรอง "สมอง" รายคืน (20 ธ.ค. 2026)
+Supabase free tier ไม่มีระบบ backup — ทุกคืน 03:00 ไทย (หลังกลั่นความจำ) ระบบสำรอง:
+- **ข้อมูล**: config (ตัด cooldown) + งานล่าสุด 200 + audit 100 + ความจำทั้งหมด
+- **ที่เก็บ**: R2 ถ้ามี binding `BACKUP` (ยังไม่เปิดใช้ R2 ในบัญชี) — ไม่งั้นลง **KV** `ordiverith-memory` คีย์ `brain-backup:<วันที่>` เก็บย้อนหลัง 7 วัน (KV ฟรี 25MB/ค่า เพียงพอ)
+- **ความครบถ้วน**: ติดตั้ง `0005_mem_dump.sql` แล้วได้ทุกแถว ไม่งั้น fallback ประกอบจาก mem_recall ทุกตำแหน่ง (team+role ครบ, ระบุ `complete:false` ในไฟล์)
+- เปิด R2 ทีหลังได้เลย: สร้าง bucket แล้วเพิ่ม binding `BACKUP` ให้ Worker — โค้ดใช้ทันทีโดยไม่ต้องแก้
 
 ## งบโควตาที่ออกแบบใหม่ (แก้ปัญหา neurons ไหม้)
 - cron ทุก 5 นาที (เดิมทุก 1 นาที) — ประมวลผลงานเท่านั้น ไม่เรียกโมเดลเอง
