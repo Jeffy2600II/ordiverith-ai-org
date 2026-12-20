@@ -90,7 +90,7 @@ async function handleInternal(request, env, ctx, url) {
   if (url.pathname === "/internal/bind") {
     const b = await request.json().catch(() => ({}));
     if (b.task_id && b.bot_message_id) {
-      await sb(env, "PATCH", "agent_tasks?id=eq." + Number(b.task_id), { bot_message_id: String(b.bot_message_id) }, "return=minimal").catch(() => {});
+      await sb(env, "PATCH", `agent_tasks?id=eq.${Number(b.task_id)}`, { bot_message_id: String(b.bot_message_id) }, "return=minimal").catch(() => {});
     }
     return Response.json({ ok: true });
   }
