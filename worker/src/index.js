@@ -1,4 +1,11 @@
-// worker/src/index.js — จุดเข้า Worker (v5: ปุ่มอนุมัติ GUI + /approve + /actions อ่านง่าย + Output Gate)
+// worker/src/index.js — จุดเข้า Worker (v6, 20 ธ.ค. 2026 เย็น)
+// ใหม่ใน v6:
+//   · หน้าต่างอินเทอร์แอคทีฟ: ปุ่มถูก "ล็อคทันที" หลังกด (type 7 UPDATE_MESSAGE + disabled)
+//     รองรับ 2 เส้นทาง: Discord ยิงตรงมาที่ Worker (Interactions Endpoint URL)
+//     หรือ Gateway รับ INTERACTION_CREATE แล้วส่งต่อมาที่ /internal/interaction — ครอบคลุมทุกการตั้งค่า
+//   · บริบทบทสนทนา = ข้อความจริงล่าสุดในช่อง Discord (gateway ส่งมา) — เลิกดึงจาก DB
+//   · แดชบอร์ดเว็บพื้นฐาน (GET /) — ดูสถานะ AI ทำงานไหม ทำอะไร ตามที่ owner สั่ง
+//   · คำสั่ง /meetings — ดูผลที่ประชุมล่าสุด
 import { verifyDiscordSignature } from "./verify.js";
 import { selfTest } from "./models.js";
 import { resolveRole } from "./prompts.js";
@@ -8,32 +15,11 @@ import { processTask } from "./agent.js";
 import { tick } from "./autonomy.js";
 import { GATEWAY_CODE } from "./gateway_code.js";
 import { guardedExec } from "./guard.js";
-import { describePendingRow } from "./approval.js";
+import { describePendingRow, lockPendingCard } from "./approval.js";
 import { describeAction, safeText } from "./outguard.js";
-
-// ───────── สร้างโซ่บทสนทนาจากข้อความที่ผู้ใช้ reply ถึงข้อความบอท ─────────
-async function buildReplyChain(env, rt) {
-  const sel = "select=id,goal,result,role,reply_to_task_id&limit=1";
-  let row = (await sb(env, "GET", `agent_tasks?bot_message_id=eq.${encodeURIComponent(String(rt.message_id))}&${sel}`))?.[0];
-  if (!row) {
-    const text = String(rt.content ?? "").trim();
-    if (!text) return { msgs: [], role: null, replyTaskId: null };
-    return {
-      msgs: [{ role: rt.is_bot ? "assistant" : "user", content: (rt.is_bot ? "" : "[ข้อความที่ผู้ใช้กำลังตอบกลับถึง] ") + text.slice(0, 1500) }],
-      role: null,
-      replyTaskId: null,
-    };
-  }
-  const first = row.id;
-  const role = row.role;
-  const pairs = [];
-  for (let n = 0; row && n < 4; n++) {
-    pairs.unshift({ role: "assistant", content: String(row.result ?? "").slice(0, 1500) });
-    pairs.unshift({ role: "user", content: String(row.goal ?? "").slice(0, 1000) });
-    row = row.reply_to_task_id ? (await sb(env, "GET", `agent_tasks?id=eq.${row.reply_to_task_id}&${sel}`))?.[0] : null;
-  }
-  return { msgs: pairs, role, replyTaskId: first };
-}
+import { workingApprovalCard, decidedApprovalCard } from "./components.js";
+import { recentMeetings, describeMeetingRow } from "./meetings.js";
+import { handleDashboard } from "./dashboard.js";
 
 // ─── Endpoint ภายใน (เรียกจาก gateway บน Render — ต้องมี INTERNAL_SECRET) ───
 async function handleInternal(request, env, ctx, url) {
@@ -59,24 +45,35 @@ async function handleInternal(request, env, ctx, url) {
 
   if (url.pathname === "/internal/task") {
     const body = await request.json().catch(() => ({}));
-    let chain = { msgs: [], role: null, replyTaskId: null };
-    if (body.reply_to?.message_id) chain = await buildReplyChain(env, body.reply_to).catch(() => chain);
-    const role = resolveRole(body.role ?? chain.role ?? "ceo");
+    const role = resolveRole(body.role ?? "ceo");
     const cfg = await getConfig(env).catch(() => ({}));
     const isOwner = !!cfg.owner_id && body.user_id === cfg.owner_id;
+
+    // v6: บริบทบทสนทนา = ข้อความจริงล่าสุดในช่อง (gateway ดึงจาก Discord มาให้)
+    //   แทนการเก็บ/ดึงประวัติจากฐานข้อมูล — Discord เก็บอยู่แล้ว เราไม่เก็บซ้ำ
+    const ctxMsgs = Array.isArray(body.channel_context)
+      ? body.channel_context
+          .filter((m) => m && String(m.t ?? "").trim())
+          .slice(-12)
+          .map((m) => ({
+            role: m.b ? "assistant" : "user",
+            content: `${m.b ? "[ข้อความก่อนหน้าของทีม AI]" : `[ข้อความก่อนหน้าจาก ${String(m.u ?? "ผู้ใช้").slice(0, 32)}]`} ${String(m.t).slice(0, 400)}`,
+          }))
+      : [];
+    const goalText = isOwner
+      ? String(body.question ?? "").slice(0, 1500)
+      : `[สมาชิก <@${body.user_id}>${body.username ? ` (${String(body.username).slice(0, 32)})` : ""} ถาม] ${String(body.question ?? "").slice(0, 1400)}`;
+
     const created = await sb(env, "POST", "agent_tasks", {
       role,
-      goal: isOwner
-        ? String(body.question ?? "").slice(0, 1500)
-        : `[สมาชิก <@${body.user_id}>${body.username ? ` (${String(body.username).slice(0, 32)})` : ""} ถาม] ${String(body.question ?? "").slice(0, 1400)}`,
+      goal: goalText,
       source: isOwner ? "owner" : "member",
-      // ไม่มี interaction token — gateway จะเป็นคนส่งคำตอบกลับช่องที่ถามเอง
+      user_id: body.user_id ? String(body.user_id) : null,
+      history: [...ctxMsgs, { role: "user", content: goalText }],
     }).catch((err) => (console.error("create task failed:", err.message), null));
     const taskId = created?.[0]?.id;
     if (!taskId) return Response.json({ error: "supabase บันทึกไม่สำเร็จ" }, { status: 502 });
-    if (chain.msgs.length) {
-      await sb(env, "PATCH", `agent_tasks?id=eq.${taskId}`, { history: [...chain.msgs, { role: "user", content: String(created[0].goal) }], reply_to_task_id: chain.replyTaskId }, "return=minimal").catch(() => {});
-    }
+
     const result = (await processTask(env, taskId, { budgetMs: 25e3 })) ?? { done: false };
     if (!result.done && body.channel_id) {
       await sb(env, "PATCH", `agent_tasks?id=eq.${taskId}`, { reply_channel_id: String(body.channel_id), reply_message_id: body.message_id ? String(body.message_id) : null }, "return=minimal").catch(() => {});
@@ -98,75 +95,95 @@ async function handleInternal(request, env, ctx, url) {
     return Response.json({ ok: true });
   }
 
+  // Interaction ที่ gateway ส่งต่อมา (กรณีแอป Discord ไม่ได้ตั้ง Interactions Endpoint URL)
+  // ตอบกลับ Discord ผ่าน REST callback แทน response ตรง — เส้นทางนี้ทำให้ปุ่มกดได้แน่นอนทั้ง 2 วิธีตั้งค่า
+  if (url.pathname === "/internal/interaction") {
+    const interaction = await request.json().catch(() => null);
+    if (!interaction || typeof interaction !== "object") return Response.json({ error: "bad payload" }, { status: 400 });
+    if (interaction.type === 1) return Response.json({ ok: true }); // PING จาก validation ของแอป
+    const payload = await routeInteraction(interaction, env, ctx).catch((e) => {
+      console.error("internal interaction failed:", e.message);
+      return { type: 4, data: { content: "⚠️ ระบบขัดข้องชั่วคราว ลองใหม่อีกครั้ง", flags: 64 } };
+    });
+    // ส่งคำตอบกลับ Discord ผ่าน callback endpoint (interaction token ใช้ได้ 15 นาที)
+    if (payload && payload.type !== 5) {
+      ctx.waitUntil(fetch(`https://discord.com/api/v10/interactions/${interaction.id}/${interaction.token}/callback`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      }).catch((e) => console.error("interaction callback failed:", e.message)));
+    }
+    return Response.json({ ok: true });
+  }
+
   return Response.json({ error: "not found" }, { status: 404 });
 }
 
-async function handleInteraction(request, env, ctx, rawBody) {
-  const sig = request.headers.get("x-signature-ed25519");
-  const ts = request.headers.get("x-signature-timestamp");
-  if (!(await verifyDiscordSignature(env.DISCORD_PUBLIC_KEY, sig, ts, rawBody))) {
-    return new Response("Bad signature", { status: 401 });
-  }
-  const interaction = JSON.parse(rawBody);
-  if (interaction.type === 1) return Response.json({ type: 1 });
-  if (interaction.type === 3) return handleButton(interaction, env, ctx); // ปุ่มอนุมัติ GUI
-  if (interaction.type !== 2) return new Response("Unhandled interaction type", { status: 400 });
-  return handleCommand(interaction, env, ctx);
+// ───────── กระจาย interaction (ใช้ร่วมทั้งเส้นทางตรงจาก Discord และผ่าน gateway) ─────────
+async function routeInteraction(interaction, env, ctx) {
+  if (interaction.type === 1) return { type: 1 }; // PING
+  if (interaction.type === 3) return handleButtonCore(interaction, env, ctx); // ปุ่มกด
+  if (interaction.type === 2) return handleCommandCore(interaction, env, ctx); // slash command
+  return { type: 4, data: { content: "ยังไม่รองรับการใช้งานแบบนี้", flags: 64 } };
 }
 
 // ───────── ปุ่มอนุมัติ (custom_id = "ap:<id>" อนุมัติ | "vt:<id>" ยกเลิก) ─────────
-// ระบบใหม่ 21 ธ.ค. 2026: ไม่มีการทำอัตโนมัติ — รอจนกว่า owner จะกดปุ่มเท่านั้น (ปุ่ม dl: เดิมถูกยกเลิก)
-async function handleButton(interaction, env, ctx) {
+// หลัก v6: กดปุ่มปั๊บ → "ล็อคปุ่มทันที" (disabled ทุกปุ่ม + สถานะเปลี่ยน) กันกดซ้ำ/กดแข่งกัน
+// ไม่มีการทำอัตโนมัติ — รอจนกว่า owner จะกดปุ่มเท่านั้น
+async function handleButtonCore(interaction, env, ctx) {
   const [op, idStr] = String(interaction.data?.custom_id ?? "").split(":");
   const id = Number(idStr);
   const userId = interaction.member?.user?.id ?? interaction.user?.id;
+  const userName = interaction.member?.user?.global_name ?? interaction.member?.user?.username ?? interaction.user?.global_name ?? interaction.user?.username ?? "เจ้าของเซิร์ฟเวอร์";
   if (!Number.isFinite(id) || !Number(idStr)) {
-    return Response.json({ type: 4, data: { content: "⚠️ ปุ่มนี้ไม่ทำงานแล้ว (ดูคิวล่าสุดด้วย /actions)", flags: 64 } });
-  }
-  if (op === "dl") {
-    return Response.json({ type: 4, data: { content: "⚠️ ระบบใหม่ไม่มีการทำอัตโนมัติ — กด **อนุมัติทันที** เพื่อให้ระบบลงมือ หรือ **ยกเลิก** เพื่อยกเลิกคำขอ", flags: 64 } });
-  }
-  if (!["ap", "vt"].includes(op)) {
-    return Response.json({ type: 4, data: { content: "⚠️ ปุ่มนี้ไม่ทำงานแล้ว (ดูคิวล่าสุดด้วย /actions)", flags: 64 } });
+    return { type: 7, data: { content: "⚠️ ปุ่มนี้ไม่ทำงานแล้ว (ดูคิวล่าสุดด้วย /actions)", components: [] } };
   }
   const cfg = await getConfig(env).catch(() => ({}));
   if (userId !== cfg.owner_id) {
-    return Response.json({ type: 4, data: { content: "⚠️ ปุ่มนี้สำหรับ owner เท่านั้น", flags: 64 } });
+    return { type: 4, data: { content: "⚠️ ปุ่มนี้สำหรับเจ้าของเซิร์ฟเวอร์เท่านั้น", flags: 64 } };
   }
-  const row = (await sb(env, "GET", `agent_pending?id=eq.${id}&select=id,role,tool,args,execute_after,status&limit=1`).catch(() => null))?.[0];
+  const row = (await sb(env, "GET", `agent_pending?id=eq.${id}&select=id,role,tool,args,execute_after,status,requester_name,created_at&limit=1`).catch(() => null))?.[0];
   if (!row || row.status !== "pending") {
-    return Response.json({ type: 7, data: { content: `การ์ด #${id} นี้จบสถานะไปแล้ว${row ? ` (${row.status})` : " (ไม่พบ)"} — ดูคิวล่าสุดด้วย /actions`, components: [] } });
+    return { type: 7, data: { content: `การ์ด #${id} นี้จบสถานะไปแล้ว${row ? ` (${row.status})` : " (ไม่พบ)"} — ดูคิวล่าสุดด้วย /actions`, components: [] } };
   }
   const actionText = describeAction(row.tool, row.args);
 
+  // ยกเลิก: ล็อคปุ่ม + การ์ดแดง ทันที
   if (op === "vt") {
-    const updated = await sb(env, "PATCH", `agent_pending?id=eq.${id}&status=eq.pending`, { status: "vetoed", result: "vetoed by owner (ปุ่ม)" }).catch(() => null);
-    return Response.json({ type: 7, data: { content: updated?.length ? `🛑 **ยกเลิกแล้ว** — ${actionText}\nยกเลิกโดย owner ผ่านปุ่ม` : `ไม่พบรายการ #${id} ที่รออนุมัติอยู่`, components: [] } });
+    const updated = await sb(env, "PATCH", `agent_pending?id=eq.${id}&status=eq.pending`, { status: "vetoed", result: "ยกเลิกโดย owner ผ่านปุ่ม" }, "return=representation").catch(() => null);
+    if (!updated?.length) return { type: 7, data: { content: `ไม่พบรายการ #${id} ที่รออนุมัติอยู่`, components: [] } };
+    const card = decidedApprovalCard({ id, role: row.role, actionText, decision: "vetoed", byName: userName });
+    return { type: 7, data: { content: "", embeds: card.embeds, components: card.components } };
+  }
+  if (op !== "ap") {
+    return { type: 7, data: { content: "⚠️ ปุ่มนี้ไม่ทำงานแล้ว (ดูคิวล่าสุดด้วย /actions)", components: [] } };
   }
 
-  // ap = อนุมัติทันที: ตอบรับก่อน (กัน timeout 3 วินาที) แล้วทำงานเบื้องหลัง แล้วอัปเดตข้อความเดิม
+  // อนุมัติ: ตอบ "กำลังลงมือ + ปุ่มล็อค" ทันที (กัน timeout 3 วินาที + กันกดซ้ำ)
+  // แล้วทำงานเบื้องหลัง แล้วอัปเดตการ์ดเป็นผลลัพธ์จริง
+  const working = workingApprovalCard({ id, role: row.role, actionText });
   ctx.waitUntil((async () => {
     const r = await runPendingNow(env, id);
-    await editOriginal(env, interaction.token, r.text).catch(() => {});
+    const card = decidedApprovalCard({ id, role: row.role, actionText, decision: r.ok ? "approved" : "failed", byName: userName, detail: r.detail });
+    await editOriginal(env, interaction.token, "", { embeds: card.embeds, components: card.components }).catch(() => {});
   })());
-  return Response.json({ type: 6 }); // DEFERRED_UPDATE_MESSAGE
+  return { type: 7, data: { content: "", embeds: working.embeds, components: working.components } };
 }
 
 // อนุมัติและทำทันที (ใช้ร่วมกันทั้งปุ่ม ap: และคำสั่ง /approve) → คืนข้อความผลลัพธ์
 async function runPendingNow(env, id) {
-  const claimed = await sb(env, "PATCH", `agent_pending?id=eq.${Number(id)}&status=eq.pending`, { status: "running" }).catch(() => null);
-  if (!claimed?.length) return { ok: false, text: `ไม่พบรายการ #${id} ที่รออนุมัติอยู่` };
+  const claimed = await sb(env, "PATCH", `agent_pending?id=eq.${Number(id)}&status=eq.pending`, { status: "running" }, "return=representation").catch(() => null);
+  if (!claimed?.length) return { ok: false, detail: `ไม่พบรายการ #${id} ที่รออนุมัติอยู่ (อาจถูกอนุมัติไปแล้ว)` };
   const item = claimed[0];
   const result = await guardedExec(env, item.role, item.tool, item.args, { trusted: true, fromQueue: true });
   const failed = String(result).startsWith("ผิดพลาด");
   await sb(env, "PATCH", `agent_pending?id=eq.${item.id}`, { status: failed ? "failed" : "done", result: String(result).slice(0, 500) }, "return=minimal").catch(() => {});
   return {
     ok: !failed,
-    text: `${failed ? "❌" : "✅"} **${failed ? "อนุมัติแล้วแต่ทำไม่สำเร็จ" : "อนุมัติและทำเรียบร้อย"}** — ${describeAction(item.tool, item.args)}\nผลลัพธ์: ${String(result).slice(0, 300)}`,
+    detail: `${failed ? "❌ อนุมัติแล้วแต่ทำไม่สำเร็จ" : "✅ อนุมัติและทำเรียบร้อย"} — ${describeAction(item.tool, item.args)}\nผลลัพธ์: ${String(result).slice(0, 300)}`,
   };
 }
 
-async function handleCommand(interaction, env, ctx) {
+// ───────── slash commands ─────────
+async function handleCommandCore(interaction, env, ctx) {
   const name = interaction.data?.name;
   const options = Object.fromEntries((interaction.data?.options ?? []).map((o) => [o.name, o.value]));
   const userId = interaction.member?.user?.id ?? interaction.user?.id;
@@ -180,21 +197,21 @@ async function handleCommand(interaction, env, ctx) {
         role,
         goal: isOwner ? options.question : `[สมาชิก <@${userId}> ถาม] ${options.question}`,
         source: isOwner ? "owner" : "member",
+        user_id: String(userId),
         interaction_token: interaction.token,
         interaction_expires: new Date(Date.now() + 14 * 6e4).toISOString(),
       }).catch((err) => (console.error("create task failed:", err.message), null));
       const taskId = created?.[0]?.id;
       if (!taskId) return ephemeral("บันทึกงานไม่สำเร็จ (Supabase) ลองใหม่อีกครั้ง");
       ctx.waitUntil(processTask(env, taskId, { budgetMs: 22e3 }));
-      return Response.json({ type: 5 });
+      return { type: 5 };
     }
     case "briefing": {
-      // ใช้งานจริงล่าสุดแทน ai_logs (ระบบความจำใหม่เก็บใน agent_tasks + agent_memory)
       const rows = (await sb(env, "GET", "agent_tasks?source=in.(owner,member)&status=eq.done&order=id.desc&limit=15").catch(() => [])) ?? [];
       const list = rows.length
         ? rows.map((r, i) => `${i + 1}. [${r.role}] ${String(r.goal).replace(/^\[สมาชิก[^\]]*\]\s*/, "").slice(0, 80)}`).join("\n")
-        : "ยังไม่มีบทสนทนาล่าสุดให้สรุป";
-      return visible(`**📋 ORDIVERITH Daily Briefing**\nบทสนทนาล่าสุดที่ทีม C-Suite ตอบ:\n` + list);
+        : "ยังไม่มีบทสนทนาล่าสุดให้สรุป (ดูบทสนทนาเต็มได้ใน Discord ตามปกติ)";
+      return visible(`**📋 สรุปคำถาม/กิจกรรมล่าสุดของทีม AI**\n${list}`);
     }
     case "status":
       ctx.waitUntil((async () => {
@@ -216,33 +233,45 @@ async function handleCommand(interaction, env, ctx) {
           `**🟢 สถานะระบบ ORDIVERITH AI C-Suite**\nลำดับโมเดล: groq → gemini → workers-ai (พักอัตโนมัติเมื่อโควตาหมด)\n` +
             tests.join("\n") +
             `\n${env.SUPABASE_URL && env.SUPABASE_SERVICE_KEY ? openTasks ? "✅ Supabase ตอบได้" : "⚠️ Supabase เข้าถึงไม่ได้" : "⬜ Supabase ไม่ได้ตั้งค่า"}\n${setup}\n` +
-            `งานค้าง: ${openTasks?.length ?? "?"} · คิวเสี่ยงสูง: ${pending?.length ?? "?"} · ข้อผิดพลาดล่าสุด: ${errors?.length ?? "?"}`
+            `งานค้าง: ${openTasks?.length ?? "?"} · รออนุมัติ: ${pending?.length ?? "?"} · ข้อผิดพลาดล่าสุด: ${errors?.length ?? "?"}\nดูภาพรวมทั้งหมดได้ที่หน้าเว็บแดชบอร์ดของระบบ`
         );
       })());
-      return Response.json({ type: 5 });
+      return { type: 5 };
     case "actions": {
       const cfg = await getConfig(env).catch(() => ({}));
-      if (userId !== cfg.owner_id) return ephemeral("เฉพาะ owner เท่านั้น");
-      const rows = (await sb(env, "GET", "agent_pending?status=eq.pending&select=id,role,tool,args,execute_after,created_at&order=id.asc&limit=15").catch(() => [])) ?? [];
+      if (userId !== cfg.owner_id) return ephemeral("เฉพาะเจ้าของเซิร์ฟเวอร์เท่านั้น");
+      const rows = (await sb(env, "GET", "agent_pending?status=eq.pending&select=id,role,tool,args,execute_after,created_at,requester_name&order=id.asc&limit=15").catch(() => [])) ?? [];
       return visible(
         rows.length
           ? `**⏳ รายการรออนุมัติ** — ระบบจะไม่ทำอัตโนมัติ ต้องกดปุ่มในการ์ด หรือ /approve · /veto เท่านั้น\n` + rows.map((r) => describePendingRow(r)).join("\n")
           : "ไม่มีรายการรออนุมัติ"
       );
     }
+    case "meetings": {
+      const rows = await recentMeetings(env, 8).catch(() => []);
+      return visible(
+        rows.length
+          ? `**📋 ที่ประชุมล่าสุดของทีม AI** — ทุกเรื่องสำคัญตัดสินด้วยเสียงข้างมาก (เห็นด้วย ≥ 3 จาก 5 ตำแหน่ง)\n` + rows.map((r) => describeMeetingRow(r)).join("\n")
+          : "ยังไม่มีการประชุม — ทีม AI เปิดวาระได้ด้วย call_meeting เมื่อมีเรื่องสำคัญ"
+      );
+    }
     case "approve": {
       const cfg = await getConfig(env).catch(() => ({}));
-      if (userId !== cfg.owner_id) return ephemeral("เฉพาะ owner เท่านั้น");
+      if (userId !== cfg.owner_id) return ephemeral("เฉพาะเจ้าของเซิร์ฟเวอร์เท่านั้น");
+      const row = (await sb(env, "GET", `agent_pending?id=eq.${Number(options.id)}&select=id,role,tool,args,status&limit=1`).catch(() => null))?.[0];
       ctx.waitUntil((async () => {
         const r = await runPendingNow(env, Number(options.id));
-        await editOriginal(env, interaction.token, r.text).catch(() => {});
+        await editOriginal(env, interaction.token, r.detail ?? "เสร็จแล้ว").catch(() => {});
+        if (row) await lockPendingCard(env, row, { decision: r.ok ? "approved" : "failed", byName: "เจ้าของเซิร์ฟเวอร์ (ผ่าน /approve)", detail: r.detail }).catch(() => {});
       })());
-      return Response.json({ type: 5 });
+      return { type: 5 };
     }
     case "veto": {
       const cfg = await getConfig(env).catch(() => ({}));
-      if (userId !== cfg.owner_id) return ephemeral("เฉพาะ owner เท่านั้น");
-      const updated = await sb(env, "PATCH", `agent_pending?id=eq.${Number(options.id)}&status=eq.pending`, { status: "vetoed", result: "vetoed by owner" }).catch(() => null);
+      if (userId !== cfg.owner_id) return ephemeral("เฉพาะเจ้าของเซิร์ฟเวอร์เท่านั้น");
+      const row = (await sb(env, "GET", `agent_pending?id=eq.${Number(options.id)}&select=id,role,tool,args,status&limit=1`).catch(() => null))?.[0];
+      const updated = await sb(env, "PATCH", `agent_pending?id=eq.${Number(options.id)}&status=eq.pending`, { status: "vetoed", result: "ยกเลิกโดย owner ผ่านคำสั่ง /veto" }, "return=representation").catch(() => null);
+      if (updated?.length && row) await lockPendingCard(env, row, { decision: "vetoed", byName: "เจ้าของเซิร์ฟเวอร์ (ผ่าน /veto)" }).catch(() => {});
       return visible(updated?.length ? `🛑 ยกเลิกรายการ #${options.id} แล้ว` : `ไม่พบรายการ #${options.id} ที่รอดำเนินการ`);
     }
     default:
@@ -251,10 +280,10 @@ async function handleCommand(interaction, env, ctx) {
 }
 
 function visible(content) {
-  return Response.json({ type: 4, data: { content, allowed_mentions: { parse: [] } } });
+  return { type: 4, data: { content, allowed_mentions: { parse: [] } } };
 }
 function ephemeral(content) {
-  return Response.json({ type: 4, data: { content: `⚠️ ${content}`, flags: 64 } });
+  return { type: 4, data: { content: `⚠️ ${content}`, flags: 64 } };
 }
 
 export default {
@@ -263,9 +292,20 @@ export default {
     if (url.pathname.startsWith("/internal/") || url.pathname === "/gateway.js") {
       return handleInternal(request, env, ctx, url);
     }
-    if (request.method !== "POST") return new Response("ORDIVERITH AI C-Suite is running.", { status: 200 });
+    // แดชบอร์ดพื้นฐาน (ภาษาไทย รีเฟรชอัตโนมัติ) — ตั้ง secret DASH_KEY เพื่อล็อคด้วย ?key=
+    if (request.method === "GET" && url.pathname === "/") {
+      return handleDashboard(request, env);
+    }
+    if (request.method !== "POST") return new Response("ORDIVERITH AI C-Suite กำลังทำงานอยู่ (แดชบอร์ด: เปิดหน้านี้ด้วยเบราว์เซอร์)", { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    // Interaction ที่ Discord ยิงตรงมา (เมื่อตั้ง Interactions Endpoint URL ชี้ที่ Worker)
     const rawBody = await request.text();
-    return handleInteraction(request, env, ctx, rawBody);
+    const sig = request.headers.get("x-signature-ed25519");
+    const ts = request.headers.get("x-signature-timestamp");
+    if (!(await verifyDiscordSignature(env.DISCORD_PUBLIC_KEY, sig, ts, rawBody))) {
+      return new Response("Bad signature", { status: 401 });
+    }
+    const interaction = JSON.parse(rawBody);
+    return Response.json(await routeInteraction(interaction, env, ctx));
   },
   async scheduled(event, env, ctx) {
     ctx.waitUntil(tick(env, event.scheduledTime));

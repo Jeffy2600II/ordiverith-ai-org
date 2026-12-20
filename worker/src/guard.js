@@ -1,8 +1,10 @@
 // Guardrails — ด่านคุณภาพก่อนสร้างช่อง/event
-// ป้องกัน: สร้างช่องซ้ำ / ตั้งชื่อกำกวม ("อีเวนต์ใหม่") / สร้างถี่เกินไป
+// ป้องกัน: สร้างช่องซ้ำ / ตั้งชื่อกำกวม ("อีเวนต์ใหม่") / สร้างถี่เกินไป / กิจกรรมไม่มีแผน
+// v6 (20 ธ.ค. เย็น): กิจกรรมที่ AI ริเริ่มเองต้องมี "แผน" จดไว้ก่อนเสมอ (owner กำหนด: ทุกอย่างต้องมีแผน)
 import { dc } from "./dc.js";
 import { getConfig, setConfig, audit } from "./db.js";
 import { execTool, toolsFor, describeTools, postStaff } from "./tools.js";
+import { recall } from "./memory.js";
 
 const CREATE_COOLDOWN_MS = 45 * 60 * 1000; // สร้างช่อง/event ได้ทุก 45 นาทีต่อตำแหน่ง
 const MIN_EVENT_NAME_LEN = 8;
@@ -95,8 +97,8 @@ async function guardCreateChannel(env, role, args) {
   return null;
 }
 
-// ตรวจก่อนสร้าง event: ซ้ำ? ชื่อกำกวม? มีรายละเอียด? เวลาอนาคต?
-async function guardCreateEvent(env, role, args) {
+// ตรวจก่อนสร้าง event: ซ้ำ? ชื่อกำกวม? มีรายละเอียด? เวลาอนาคต? มีแผนรองรับ?
+async function guardCreateEvent(env, role, args, opts = {}) {
   const name = String(args?.name ?? "").trim();
   if (!name) return null;
 
@@ -144,6 +146,27 @@ async function guardCreateEvent(env, role, args) {
       `กิจกรรมทั้งหมดที่มีอยู่:\n${list || "• (ไม่มี)"}\n\nถ้าต้องการส่งเสริมกิจกรรมเดิม ให้ประกาศในช่องที่มีอยู่แทน`
     );
   }
+
+  // v6: กิจกรรมที่ AI ริเริ่มเอง (ไม่ใช่คำสั่งตรงจาก owner) ต้องมี "แผน" รองรับก่อน
+  // แผน = โน้ต (note_write) หรือญัตติที่ประชุมที่พูดถึงกิจกรรมนี้ — ตามหลัก "ทุกอย่างต้องมีแผน"
+  if (!opts.direct && !opts.fromQueue) {
+    const core = normalizeName(name);
+    let planNote = null;
+    if (core.length >= 8) {
+      const rows = await recall(env, { q: name, role, user: null, trusted: true, k: 10 }).catch(() => []);
+      planNote = rows.find((r) => {
+        const t = String(r.mtext ?? r.text ?? "").toLowerCase();
+        return /\u0e41\u0e1c\u0e19|\u0e21\u0e15\u0e34|\u0e08\u0e32\u0e01\u0e17\u0e35\u0e48\u0e1b\u0e23\u0e30\u0e0a\u0e38\u0e21|plan/i.test(t) && t.includes(core.slice(0, Math.min(12, core.length)));
+      });
+    }
+    if (!planNote) {
+      return block(
+        env, role,
+        `กิจกรรม "${name}" ยังไม่มีแผนรองรับ — ทุกกิจกรรมต้องมีแผนก่อนลงมือ (กติกาองค์กร)`,
+        `ขั้นตอน: (1) จดแผนด้วย note_write — ชื่อกิจกรรม เป้าหมาย กติกา เวลา รางวัล (2) หรือเสนอเข้าที่ประชุมด้วย call_meeting แล้วรอมติ\nเมื่อมีแผนจดไว้แล้วจึงสร้างกิจกรรมได้ — แผนช่วยให้ทีมตรวจสอบและต่อยอดกิจกรรมได้ต่อเนื่อง`
+      );
+    }
+  }
   return null;
 }
 
@@ -155,7 +178,7 @@ export async function guardedExec(env, role, tool, args, opts = {}) {
       if (refusal) return refusal;
     }
     if (tool === "discord_create_event" && !opts.fromQueue) {
-      const refusal = await guardCreateEvent(env, role, args);
+      const refusal = await guardCreateEvent(env, role, args, opts);
       if (refusal) return refusal;
     }
 
@@ -176,5 +199,3 @@ export async function guardedExec(env, role, tool, args, opts = {}) {
 }
 
 export { execTool, toolsFor, describeTools, postStaff };
-
-

@@ -1,0 +1,135 @@
+// worker/src/dashboard.js — แดชบอร์ดพื้นฐานดูสถานะทีม AI (v6, 20 ธ.ค. 2026)
+//
+// หลักการ (owner กำหนด): "สร้างไว้เฉยๆให้มันดูได้ว่า AI กำลังทำอะไร ทำงานหรือไม่"
+//   · หน้าเดียว อ่านอย่างเดียว ภาษาไทยทั้งหมด รีเฟรชอัตโนมัติทุก 15 วินาที
+//   · ไม่มี framework — HTML สั้นๆ โหลดไว (ยังไม่ทุ่มด้าน dashboard แบบที่ owner บอก)
+//   · ความปลอดภัย: ถ้าตั้ง secret DASH_KEY ต้องเปิดพร้อม ?key=... เท่านั้น (แนะนำให้ตั้ง)
+//   · ไม่แสดงคำตอบเก่าของ AI (เราไม่เก็บแล้ว) — แสดงเฉพาะ "งานอะไร เข้าสถานะอะไร เมื่อไร"
+import { sb, getConfig } from "./db.js";
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const ago = (iso) => {
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return "-";
+  const s = Math.max(0, Math.floor((Date.now() - t) / 1000));
+  if (s < 60) return `${s} วิที่แล้ว`;
+  if (s < 3600) return `${Math.floor(s / 60)} นาทีที่แล้ว`;
+  if (s < 86400) return `${Math.floor(s / 3600)} ชม.ที่แล้ว`;
+  return `${Math.floor(s / 86400)} วันที่แล้ว`;
+};
+const TH_TIME = (iso) => {
+  const t = Date.parse(iso);
+  return Number.isFinite(t) ? new Date(t).toLocaleString("th-TH", { timeZone: "Asia/Bangkok", dateStyle: "short", timeStyle: "short" }) : "-";
+};
+
+const ROLE_TH = { ceo: "CEO", coo: "COO", cto: "CTO", cmo: "CMO", chro: "CHRO", system: "ระบบ" };
+const STATUS_TH = { open: "🟡 กำลังทำ", done: "🟢 เสร็จ", failed: "🔴 ล้มเหลว", pending: "🟠 รออนุมัติ", approved: "🟢 อนุมัติ", vetoed: "⚫ ยกเลิก", running: "⚙️ กำลังลงมือ" };
+const st = (s) => STATUS_TH[s] ?? esc(s);
+
+async function table(env, query, cols) {
+  try {
+    return (await sb(env, "GET", query)) ?? [];
+  } catch {
+    return [{ _err: true }]; // ตารางยังไม่ติดตั้ง / พังชั่วคราว — dashboard ยังแสดงส่วนอื่นได้
+  }
+}
+
+function card(label, value, color) {
+  return `<div class="card"><div class="num" style="color:${color}">${esc(value)}</div><div class="lbl">${esc(label)}</div></div>`;
+}
+function tbl(headers, rows) {
+  if (!rows.length) return `<p class="empty">ยังไม่มีข้อมูล</p>`;
+  if (rows[0]._err) return `<p class="empty warn">ตารางนี้ยังไม่พร้อม (ติดตั้ง migration ใน supabase/migrations ก่อน)</p>`;
+  return `<table><thead><tr>${headers.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows
+    .map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`)
+    .join("")}</tbody></table>`;
+}
+
+async function dashboardData(env) {
+  const cfg = await getConfig(env, true).catch(() => ({}));
+  const [tasks, pending, meetings, auditRows] = await Promise.all([
+    table(env, "agent_tasks?order=id.desc&limit=15&select=id,role,goal,source,status,created_at"),
+    table(env, "agent_pending?order=id.desc&limit=10&select=id,role,tool,args,status,created_at"),
+    table(env, "agent_meetings?order=id.desc&limit=8&select=id,topic,proposer,status,result,votes_summary,created_at"),
+    table(env, "agent_audit?order=id.desc&limit=12&select=id,role,tool,ok,created_at"),
+  ]);
+  const openTasks = tasks.filter((r) => r.status === "open").length;
+  const waitPending = pending.filter((r) => r.status === "pending").length;
+  const errAudit = auditRows.filter((r) => r.ok === false).length;
+  return { cfg, tasks, pending, meetings, auditRows, openTasks, waitPending, errAudit };
+}
+
+function renderHtml(d) {
+  const { cfg, tasks, pending, meetings, auditRows, openTasks, waitPending, errAudit } = d;
+  const hbs = Object.entries(cfg)
+    .filter(([k]) => k.startsWith("hb_last_"))
+    .map(([k, v]) => ({ role: k.replace("hb_last_", "").replace(/_hb$|_daily$/, ""), at: v }))
+    .slice(0, 10);
+  const toolTh = { discord_delete_channel: "ลบช่อง", discord_kick_member: "เตะสมาชิก", discord_ban_member: "แบนสมาชิก", discord_create_channel: "สร้างช่อง", discord_create_event: "สร้างกิจกรรม", discord_send_message: "ส่งข้อความ", cf_write: "แก้ Cloudflare" };
+  return `<!doctype html><html lang="th"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="15">
+<title>ORDIVERITH AI C-Suite — แดชบอร์ด</title>
+<style>
+:root{--bg:#0f1115;--card:#1a1d24;--line:#2a2e38;--tx:#e8eaf0;--mut:#8b93a3;--ok:#57f287;--wait:#f0b232;--bad:#ed4245;--meet:#9b59b6}
+*{box-sizing:border-box}body{margin:0;font-family:'Segoe UI','Noto Sans Thai',Tahoma,sans-serif;background:var(--bg);color:var(--tx);padding:20px}
+h1{font-size:20px;margin:0 0 4px}.sub{color:var(--mut);font-size:13px;margin-bottom:18px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:22px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;text-align:center}
+.num{font-size:30px;font-weight:700}.lbl{color:var(--mut);font-size:13px;margin-top:4px}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+h2{font-size:15px;margin:0 0 10px;color:var(--mut);font-weight:600;text-transform:uppercase;letter-spacing:.5px}
+table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--mut);font-weight:600}.empty{color:var(--mut);font-size:13px;margin:4px 0}
+.warn{color:var(--wait)}.badge{display:inline-block;background:var(--line);border-radius:6px;padding:1px 7px;font-size:12px}
+footer{color:var(--mut);font-size:12px;text-align:center;margin-top:8px}
+</style></head><body>
+<h1>🏢 ORDIVERITH AI C-Suite — แดชบอร์ดทีม AI</h1>
+<div class="sub">เซิร์ฟเวอร์: ${esc(cfg.guild_id ? "เชื่อมต่อแล้ว" : "ยังไม่ผูก")} · ระบบพร้อม: ${cfg.setup_done ? "ใช่" : esc(cfg.setup_error ?? "กำลังตั้งค่า")} · อัปเดตล่าสุด ${esc(TH_TIME(new Date().toISOString()))} (รีเฟรชอัตโนมัติ 15 วิ)</div>
+<div class="grid">
+${card("งานค้างตอนนี้", openTasks, "var(--wait)")}
+${card("รอ owner อนุมัติ", waitPending, "var(--meet)")}
+${card("การประชุมล่าสุด", meetings.filter((r) => !r._err).length, "var(--meet)")}
+${card("ความผิดพลาดล่าสุด", errAudit, errAudit > 0 ? "var(--bad)" : "var(--ok)")}
+</div>
+<section><h2>⏳ รออนุมัติจาก owner (กดปุ่มในช่อง staff)</h2>
+${tbl(["#", "ตำแหน่ง", "การกระทำ", "สถานะ", "เมื่อ"],
+    pending.filter((r) => !r._err).map((r) => [
+      r.id, esc(ROLE_TH[r.role] ?? r.role),
+      esc((toolTh[r.tool] ?? r.tool) + " " + Object.entries(r.args ?? {}).slice(0, 2).map(([k, v]) => `${k}=${String(v).slice(0, 30)}`).join(" ")).slice(0, 90),
+      st(r.status), esc(ago(r.created_at)),
+    ]))}</section>
+<section><h2>📋 ที่ประชุมล่าสุด</h2>
+${tbl(["#", "วาระ", "ผล", "เสียง", "เมื่อ"],
+    meetings.filter((r) => !r._err).map((r) => [
+      r.id, esc(String(r.topic).slice(0, 70)), st(r.result), esc(r.votes_summary ?? "-"), esc(ago(r.created_at)),
+    ]))}</section>
+<section><h2>🗂️ งานล่าสุด (ไม่เก็บเนื้อหาคำตอบ — ดูบทสนทนาได้ใน Discord)</h2>
+${tbl(["#", "ตำแหน่ง", "งาน/คำถาม", "ที่มา", "สถานะ", "เมื่อ"],
+    tasks.filter((r) => !r._err).map((r) => [
+      r.id, esc(ROLE_TH[r.role] ?? r.role), esc(String(r.goal ?? "").replace(/^\[สมาชิก[^\]]*\]\s*/, "").slice(0, 80)),
+      `<span class="badge">${esc(r.source)}</span>`, st(r.status), esc(ago(r.created_at)),
+    ]))}</section>
+<section><h2>🛠️ การลงมือล่าสุด (audit)</h2>
+${tbl(["ตำแหน่ง", "เครื่องมือ", "ผล", "เมื่อ"],
+    auditRows.filter((r) => !r._err).map((r) => [
+      esc(ROLE_TH[r.role] ?? r.role), esc(toolTh[r.tool] ?? r.tool), r.ok ? "🟢" : "🔴", esc(ago(r.created_at)),
+    ]))}</section>
+<section><h2>💓 รอบตรวจล่าสุดของแต่ละตำแหน่ง</h2>
+${hbs.length ? `<table><tbody>${hbs.map((h) => `<tr><td>${esc(ROLE_TH[h.role] ?? h.role)}</td><td>${esc(ago(h.at))}</td></tr>`).join("")}</tbody></table>` : `<p class="empty">ยังไม่มีบันทึกรอบตรวจ</p>`}</section>
+<footer>ORDIVERITH AI C-Suite · หน้านี้อ่านอย่างเดียว · ตั้ง secret DASH_KEY เพื่อล็อคการเข้าถึง (?key=...)</footer>
+</body></html>`;
+}
+
+// จุดเข้า: (request, env) → Response HTML
+async function handleDashboard(request, env) {
+  const url = new URL(request.url);
+  if (env.DASH_KEY) {
+    const got = url.searchParams.get("key") ?? request.headers.get("x-dash-key") ?? "";
+    if (got !== env.DASH_KEY) return new Response("ต้องใส่รหัสผ่าน (?key=...)", { status: 401, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+  }
+  const d = await dashboardData(env);
+  return new Response(renderHtml(d), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
+}
+
+export { handleDashboard, dashboardData };

@@ -2,6 +2,7 @@
 // ใช้กับ: คำสั่งลบช่องชัดเจนของ owner (fastOnly — ไม่ผ่านโมเดล เสร็จเป็นวินาที)
 // อัปเดต 20 ธ.ค. 2026: resolveChannelsAll (ลบหลายช่อง/ชื่อคล้าย), verifyDeletes (ตรวจซ้ำหลังลบ),
 //                      แคชสถานะเซิร์ฟเวอร์ใน KV (Render หลับก็ยังทำงานได้), trace → agent_audit
+// v6 (เย็น): ส่ง requester ให้การ์ดอนุมัติ + flag v2: true (บันทึกเฉพาะบันทึกการลงมือ ไม่ใช่คำตอบ)
 import { sb, getConfig, audit } from "./db.js";
 import { dc } from "./dc.js";
 import { PERSONAS } from "./prompts.js";
@@ -236,9 +237,9 @@ function explicitlyAsked(goal, call, st) {
   });
 }
 
-async function queueHigh(env, role, call, label) {
-  // AI (planner) ริเริ่มเองและเป้าหมายไม่ได้ระบุตรงในคำสั่ง → ขออนุมัติผ่านการ์ด GUI ปุ่มกด แล้วรอเท่านั้น
-  const { id } = await createPending(env, { role, tool: call.name, args: call.args ?? {}, reason: call.args?.reason, sourceLabel: `v2 planner — เป้าหมายไม่ได้ระบุตรงในคำสั่ง (${label})` });
+async function queueHigh(env, role, call, label, requester) {
+  // AI (planner) ริเริ่มเองและเป้าหมายไม่ได้ระบุตรงในคำสั่ง → ส่งหน้าต่างยืนยัน (ปุ่มกด) แล้วรอเท่านั้น
+  const { id } = await createPending(env, { role, tool: call.name, args: call.args ?? {}, reason: call.args?.reason, requester, sourceLabel: `v2 planner — เป้าหมายไม่ได้ระบุตรงในคำสั่ง (${label})` });
   return `⏳ ขออนุมัติแล้ว #${id} — ${describeAction(call.name, call.args)} (${label})\nการ์ดอนุมัติอยู่ช่อง staff — ระบบจะรอจนกว่า owner จะกดอนุมัติ (ไม่มีการทำอัตโนมัติ)`;
 }
 
@@ -249,7 +250,7 @@ async function execLocal(env, role, call, taskId) {
   return String(out);
 }
 
-async function executeCalls(env, { role, goal, calls, cfg, st, taskId, direct }) {
+async function executeCalls(env, { role, goal, calls, cfg, st, taskId, direct, requester = null }) {
   const lines = [];
   const trace = [];
   let gwBatch = [];
@@ -259,7 +260,7 @@ async function executeCalls(env, { role, goal, calls, cfg, st, taskId, direct })
     const label = call.label ?? labelOf(call, st);
     if (!t || !PLANNER_TOOLS.includes(call.name)) { outcomes[i] = { ok: false, text: `❌ ${call.name}: ไม่มีเครื่องมือนี้` }; continue; }
     if (isHigh(call.name) && !direct && !explicitlyAsked(goal, call, st)) {
-      outcomes[i] = { ok: true, text: await queueHigh(env, role, call, label), queued: true };
+      outcomes[i] = { ok: true, text: await queueHigh(env, role, call, label, requester), queued: true };
       continue;
     }
     if (GW_OP[call.name]) gwBatch.push({ call, label, idx: i });
@@ -373,11 +374,11 @@ async function runV2(env, task, { fastOnly = false } = {}) {
       const gone = fast.length - stillThere.length;
       return { done: true, text: `⚠️ ตรวจสดจาก Discord แล้วพบว่า ${gone} จาก ${fast.length} ช่องที่ระบุ ไม่มีอยู่จริงตอนนี้ (อาจถูกลบไปก่อนหน้านี้) — ยังไม่ได้ลบอะไรทั้งสิ้น ใช้ discord_list_channels ดูรายชื่อล่าสุด หรือระบุ id ใหม่`.slice(0, 1800) };
     }
-    const ex = await executeCalls(env, { role, goal, calls: fast, cfg, st: stFresh, taskId: task.id, direct: true });
+    const ex = await executeCalls(env, { role, goal, calls: fast, cfg, st: stFresh, taskId: task.id, direct: true, requester: { id: task.user_id ?? null, name: null } });
     const vx = await verifyDeletes(env, cfg, stFresh, fast).catch(() => "");
     trace.push({ kind: "plan", name: "fast-path", ok: true, ms: 0, detail: { n: fast.length } }, ...ex.trace, { kind: "model", name: "total", ok: ex.allOk, ms: Date.now() - t0 });
     await writeTrace(env, task.id, trace);
-    return { done: true, text: (ex.lines.join("\n") + vx).slice(0, 1800) };
+    return { done: true, v2: true, text: (ex.lines.join("\n") + vx).slice(0, 1800) };
   }
   if (fastOnly) return { fallback: true, error: "nofast" };
 
@@ -394,12 +395,12 @@ async function runV2(env, task, { fastOnly = false } = {}) {
     await writeTrace(env, task.id, [...trace, { kind: "model", name: "total", ok: true, ms: Date.now() - t0 }]);
     return p.text ? { done: true, text: p.text.slice(0, 1800) } : { fallback: true, error: "planner ไม่ตอบอะไรเลย" };
   }
-  const ex = await executeCalls(env, { role, goal, calls: p.calls, cfg, st, taskId: task.id, direct: false });
+  const ex = await executeCalls(env, { role, goal, calls: p.calls, cfg, st, taskId: task.id, direct: false, requester: { id: task.user_id ?? null, name: null } });
   const vx = await verifyDeletes(env, cfg, st, p.calls).catch(() => "");
   trace.push(...ex.trace, { kind: "model", name: "total", ok: ex.allOk, ms: Date.now() - t0 });
   await writeTrace(env, task.id, trace);
   const head = p.text ? p.text + "\n" : "";
-  return { done: true, text: (head + ex.lines.join("\n") + vx).slice(0, 1800) };
+  return { done: true, v2: true, text: (head + ex.lines.join("\n") + vx).slice(0, 1800) };
 }
 
 export { runV2, loadState, stateBlock, executeCalls, fastPlan, DELETE_CH };
