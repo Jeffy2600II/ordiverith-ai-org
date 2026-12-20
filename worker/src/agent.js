@@ -1,6 +1,7 @@
 // worker/src/agent.js — v4 (20 ธ.ค. 2026)
 // สืบทอดจากเวอร์ชันที่รันจริง (runChat: สนทนาธรรมชาติ + native tool-calling)
 // ใหม่: ระบบความจำ 3 ชั้น (memory.js) + บันทึก episode อัตโนมัติ + trace ไป agent_audit (ตารางเดิม 403)
+// + บทเรียนจากงานล้มเหลว (recordLesson → ความจำกลาง)
 import { chatModel, toolChat, explainError } from "./models.js";
 import { PERSONAS } from "./prompts.js";
 import { guardedExec, toolsFor, postStaff } from "./guard.js";
@@ -10,6 +11,7 @@ import { trim } from "./util.js";
 import { dc } from "./dc.js";
 import { runV2, DELETE_CH } from "./v2.js";
 import { buildMemoryBlock, logEpisode } from "./memory.js";
+import { recordLesson } from "./research.js";
 
 // ───────── ซ่อม JSON ที่โมเดลพิมพ์เพี้ยน ─────────
 function fixJson(s) {
@@ -277,6 +279,8 @@ async function processTask(env, taskId, opts) {
   if (!result.done) {
     if (result.error && !(await scheduleRetry(env, locked, result.error))) {
       const ex = explainError(result.error);
+      // จดบทเรียนจากความล้มเหลว → ความจำกลาง (error รูปแบบเดิม = บทเรียนเดียว)
+      await recordLesson(env, locked, result.error).catch(() => {});
       await finishTask(
         env, locked,
         `⚠️ ทำงานไม่สำเร็จครับ/ค่ะ — ลองซ้ำหลายรอบแล้วแต่ยังไม่สำเร็จ งานนี้หยุดไว้ให้เจ้าของตัดสินใจ\n**ปัญหาคือ:** ${ex.summary}\n**แนวทาง:** ${ex.hint}\n||-# [dev] ${String(result.error).slice(0, 400)}||`,
