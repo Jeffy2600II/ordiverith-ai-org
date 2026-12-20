@@ -6,6 +6,12 @@ keep_vars = true   # ไม่ทับตัวแปร/secret ที่ตั
 [ai]
 binding = "AI"
 
+# แคชสถานะเซิร์ฟเวอร์ (ใช้ตอน Render gateway หลับ — ทำให้คำสั่งลบช่องยังเร็ว)
+# namespace id ดูได้ด้วย: npx wrangler kv namespace list
+[[kv_namespaces]]
+binding = "KV"
+id = "945a2e596aaa496b833d490c3842b923"
+
 [triggers]
 crons = ["*/5 * * * *"]
 
