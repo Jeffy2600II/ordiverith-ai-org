@@ -1,2 +1,16 @@
-import{trim as n}from"./util.js";const s="ai_logs";async function o(e,t,r={}){return await fetch(`${e.SUPABASE_URL}/rest/v1/${t}`,{...r,headers:{apikey:e.SUPABASE_SERVICE_KEY,...String(e.SUPABASE_SERVICE_KEY).startsWith("eyJ")?{Authorization:`Bearer ${e.SUPABASE_SERVICE_KEY}`}:{},"Content-Type":"application/json",Prefer:r.prefer??"return=minimal",...r.headers||{}}})}async function c(e,t){if(!(!e.SUPABASE_URL||!e.SUPABASE_SERVICE_KEY))try{const r=t.member?.user??t.user??{};await o(e,s,{method:"POST",body:JSON.stringify({discord_user_id:r.id??null,discord_username:r.username??"unknown",command:t.data?.name??"unknown",role:t.data?.options?.find(a=>a.name==="role")?.value??null,question:n(t.data?.options?.find(a=>a.name==="question")?.value??"",900)})})}catch(r){console.error("supabase log failed:",r.message)}}async function u(e,t=10){if(!e.SUPABASE_URL||!e.SUPABASE_SERVICE_KEY)return[];try{const r=new Date(Date.now()-6048e5).toISOString(),a=await o(e,`${s}?created_at=gte.${r}&select=role,question&order=created_at.desc&limit=${t}`);return a.ok?await a.json():[]}catch(r){return console.error("supabase fetch failed:",r.message),[]}}async function S(e){if(!(!e.SUPABASE_URL||!e.SUPABASE_SERVICE_KEY))try{await o(e,`${s}?select=id&limit=1`),console.log("supabase keep-alive ping ok")}catch(t){console.error("supabase ping failed:",t.message)}}export{u as fetchRecentActivity,c as logInteraction,S as pingSupabase};
+// worker/src/supabase.js — เหลือเฉพาะ keep-alive (ai_logs เลิกใช้แล้ว — ระบบความจำใหม่ใช้ agent_tasks + agent_memory)
+async function pingSupabase(env) {
+  if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_KEY) return;
+  try {
+    await fetch(`${env.SUPABASE_URL}/rest/v1/agent_config?select=key&limit=1`, {
+      headers: {
+        apikey: env.SUPABASE_SERVICE_KEY,
+        ...(String(env.SUPABASE_SERVICE_KEY).startsWith("eyJ") ? { Authorization: `Bearer ${env.SUPABASE_SERVICE_KEY}` } : {}),
+      },
+    });
+  } catch (e) {
+    console.error("supabase ping failed:", e.message);
+  }
+}
 
+export { pingSupabase };
