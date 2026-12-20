@@ -1,12 +1,17 @@
-// worker/src/tools.js — เครื่องมือของแต่ละตำแหน่ง (สะกิดใหม่ให้อ่านง่าย 20 ธ.ค. 2026)
-// เปลี่ยนแปลงสำคัญ: note_write ใช้ระบบความจำใหม่ (agent_memory) แทน agent_notes
-// เพิ่ม: memory_search — ค้นความจำระยะยาวทั้งของตัวเองและของทีม
+// worker/src/tools.js — เครื่องมือของแต่ละตำแหน่ง
+// เปลี่ยนแปลงสำคัญ:
+//   · note_write ใช้ระบบความจำใหม่ (agent_memory)
+//   · Smart Approval (owner สั่งตรง = ทำเลย+ยืนยัน, AI ริเริ่ม = ขออนุมัติผ่านปุ่ม GUI แล้วรอจนกว่าจะได้รับอนุมัติ)
+//   · resolveChannelFull (21 ธ.ค. 2026): ค้นช่องแบบปลอดภัย — emoji/สัญลักษณ์ตกแต่งต่างกัน = คนละช่อง ห้ามเลือกแทน
+//     + error ทุกกรณีแนบรายชื่อช่องที่ใกล้เคียง เพื่อไม่ให้ AI ไปยืนยันกับผู้ใช้ว่า "ไม่มีในระบบ" โดยไม่จำเป็น
+//   · ใหม่: discord_list_channels (รายชื่อสด), memory_invalidate (ยกเลิกความจำเก่าที่ผิด)
 import { dc, sendMessage, dmUser } from "./dc.js";
 import { sb, getConfig, audit } from "./db.js";
-import { remember, recall } from "./memory.js";
+import { remember, recall, memRpc } from "./memory.js";
+import { createPending } from "./approval.js";
+import { describeAction, safeText } from "./outguard.js";
 
 const ROLES = ["ceo", "coo", "cto", "cmo", "chro"];
-const QUEUE_DELAY_MIN = 20; // งานเสี่ยงสูง คิดไว้ 20 นาทีให้ owner ยกเลิกได้
 
 const needArg = (a, k) => {
   if (a?.[k] === undefined || a?.[k] === null || a?.[k] === "") throw new Error(`ขาด argument: ${k}`);
@@ -19,12 +24,86 @@ async function guildId(env) {
   return cfg.guild_id;
 }
 
+// ───────── ค้นหาช่องแบบปลอดภัย (ตรวจสดจาก Discord ทุกครั้ง ไม่ใช้แคช) ─────────
+// บทเรียนจากเหตุการณ์ "ขอลบ 🏆│referral-challenge แต่ระบบไปเลือก 🏂│referral-challenge" (21 ธ.ค. 2026):
+//   · เดิม normalize ตัด emoji ทิ้ง ทำให้ช่องคนละตัวกลายเป็นชื่อเดียวกัน = ลบผิดช่องได้!
+// กฎใหม่:
+//   1) id → ตรวจว่ายังมีจริงในเซิร์ฟเวอร์
+//   2) ชื่อตรงเป๊ะ (ไม่สนตัวพิมพ์) → ใช้ได้ (ซ้ำหลายช่อง = ให้ระบุ id)
+//   3) ชื่อหลังตัด decoration ตรงกัน → ใช้ได้เฉพาะเมื่อผู้เรียกส่งชื่อหลักมาเอง (ไม่มี emoji/│ ฯลฯ)
+//      และมีผลลัพธ์เดียวเท่านั้น — ถ้าผู้เรียกใส่ decoration มาเองแต่ไม่ตรงเป๊ะ = เป็นคนละช่อง ห้ามเลือกแทนเด็ดขาด
+//   4) ไม่เจอ → error พร้อมรายชื่อช่องที่ใกล้เคียง + id เพื่อให้ AI แก้ตัวเองได้
+const DECOR_RE = /[^0-9a-z\u0e00-\u0e7f-]/i; // อักขระนอกเหนือจาก อังกฤษ/ไทย/ตัวเลข/ขีด = decoration (emoji, │, ・ ฯลฯ)
+
+function normChan(s) {
+  return String(s ?? "")
+    .toLowerCase()
+    .replace(/[\u2010-\u2015\u2043\u2212]/g, "-")
+    .replace(/[^0-9a-z\u0e00-\u0e7f-]/g, "")
+    .replace(/-{2,}/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+async function listChannels(env) {
+  return (await dc(env, "GET", `/guilds/${await guildId(env)}/channels`)) ?? [];
+}
+
+const channelLabel = (c) => `#${c.name} (id: ${c.id})`;
+
+function closeMatches(list, ref) {
+  const n = normChan(ref);
+  if (!n) return [];
+  return list
+    .map((c) => {
+      const cn = normChan(c.name);
+      if (!cn) return null;
+      if (cn === n) return { c, s: 100 };
+      if (cn.includes(n) || n.includes(cn)) return { c, s: 60 };
+      return null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.s - a.s)
+    .slice(0, 6)
+    .map((x) => x.c);
+}
+
+async function resolveChannelFull(env, ref) {
+  const raw = String(ref).replace(/[<#>]/g, "").trim();
+  const list = await listChannels(env);
+
+  // 1) id — ตรวจว่ายังมีจริง
+  if (/^\d{15,25}$/.test(raw)) {
+    const byId = list.find((c) => c.id === raw);
+    if (byId) return { id: byId.id, name: byId.name };
+    throw new Error(`ไม่พบช่อง id ${raw} (ตรวจสดจาก Discord แล้ว — อาจถูกลบไปก่อนหน้านี้ ใช้ discord_list_channels ดูรายชื่อล่าสุด อย่ายืนยันกับผู้ใช้ว่าไม่มีจนกว่าจะเห็นรายชื่อจริง)`);
+  }
+
+  // 2) ชื่อตรงเป๊ะ
+  const exact = list.filter((c) => c.name.toLowerCase() === raw.toLowerCase());
+  if (exact.length === 1) return { id: exact[0].id, name: exact[0].name };
+  if (exact.length > 1) {
+    throw new Error(`ชื่อ "${ref}" ตรงกับ ${exact.length} ช่อง — ระบุ id แทน: ${exact.map(channelLabel).join(" / ")}`);
+  }
+
+  // 3) ชื่อหลังตัด decoration — เฉพาะเมื่อผู้เรียกไม่ได้ใส่ decoration เอง และผลลัพธ์เดียว
+  const n = normChan(raw);
+  const eq = list.filter((c) => normChan(c.name) === n);
+  const askedDecorated = DECOR_RE.test(raw.replace(/\s+/g, ""));
+  if (!askedDecorated && n && eq.length === 1) return { id: eq[0].id, name: eq[0].name };
+
+  // 4) ไม่เจอ/กำกวม — แนบตัวเลือกที่ใกล้เคียงเสมอ
+  const near = closeMatches(list, raw);
+  const hint = near.length
+    ? `ช่องที่ชื่อใกล้เคียง (ตรวจสดแล้ว): ${near.map(channelLabel).join(" / ")}`
+    : `เรียก discord_list_channels เพื่อดูรายชื่อช่องล่าสุดทั้งหมด แล้วระบุ id หรือชื่อเต็มที่ตรงเป๊ะ`;
+  if (askedDecorated && eq.length) {
+    throw new Error(`ไม่พบช่อง "${raw}" ตรงเป๊ะ — ช่องที่พบนี้ต่างจากที่ระบุ (สัญลักษณ์/อิโมจิไม่เหมือนกัน = คนละช่อง) ห้ามเลือกช่องอื่นแทนโดยอัตโนมัติ ${hint} ถ้าต้องการช่องใดช่องหนึ่งจริง ให้ระบุ id ของช่องนั้น`);
+  }
+  throw new Error(`ไม่พบช่อง: ${ref} — ${hint}`);
+}
+
 async function resolveChannel(env, ref) {
-  const id = String(ref).replace(/[<#>]/g, "");
-  if (/^\d{15,25}$/.test(id)) return id;
-  const ch = (await dc(env, "GET", `/guilds/${await guildId(env)}/channels`)).find((c) => c.name === id.toLowerCase().replace(/^#/, ""));
-  if (!ch) throw new Error(`ไม่พบช่อง: ${ref}`);
-  return ch.id;
+  return (await resolveChannelFull(env, ref)).id;
 }
 
 async function protectedSet(env) {
@@ -57,6 +136,23 @@ const TOOLS = {
       });
     },
   },
+  discord_list_channels: {
+    risk: "low", roles: ROLES, memberSafe: true,
+    desc: "ดูรายชื่อช่องล่าสุดแบบสดจาก Discord — ใช้ทุกครั้งที่เครื่องมืออื่นบอก 'ไม่พบช่อง' หรือเมื่อผู้ใช้ยืนยันว่าช่องมีอยู่จริง ก่อนจะไปยืนยันอะไรกับผู้ใช้ (ห้ามบอกผู้ใช้ว่า 'ไม่มีในระบบ' โดยไม่ได้เช็กรายชื่อสดก่อน)",
+    args: { query: "(ถ้ามี) กรองเฉพาะช่องที่ชื่อเกี่ยวกับคำนี้" },
+    async run(env, a) {
+      const list = await listChannels(env);
+      const q = normChan(a.query ?? "");
+      const hits = (q ? list.filter((c) => normChan(c.name).includes(q)) : list).slice(0, 60);
+      if (!hits.length) {
+        return q
+          ? `ไม่พบช่องที่ชื่อเกี่ยวกับ "${a.query}" — ทั้งเซิร์ฟเวอร์มี ${list.length} ช่อง (เรียกโดยไม่ใส่ query เพื่อดูทั้งหมด)`
+          : "เซิร์ฟเวอร์นี้ยังไม่มีช่อง";
+      }
+      const cats = Object.fromEntries(list.filter((c) => c.type === 4).map((c) => [c.id, c.name]));
+      return `ช่องที่พบ ${hits.length}/${list.length} รายการ (สดจาก Discord เมื่อครู่):\n` + hits.map((c) => `- id ${c.id} | ${c.name} | ${c.type === 4 ? "หมวด" : `หมวด: ${cats[c.parent_id] ?? "-"}`}`).join("\n");
+    },
+  },
 
   // ───── Discord: พูด/สร้าง ─────
   discord_send_message: {
@@ -64,9 +160,9 @@ const TOOLS = {
     desc: "ส่งข้อความเข้าช่อง (ไม่ ping @everyone)",
     args: { channel: "id หรือชื่อช่อง", content: "ข้อความ" },
     async run(env, a, ctx) {
-      const ch = await resolveChannel(env, needArg(a, "channel"));
-      await sendMessage(env, ch, needArg(a, "content"), `${ctx.role} agent`);
-      return "ส่งแล้ว";
+      const ch = await resolveChannelFull(env, needArg(a, "channel"));
+      await sendMessage(env, ch.id, needArg(a, "content"), `${ctx.role} agent`);
+      return `ส่งแล้ว (${channelLabel(ch)})`;
     },
   },
   discord_create_channel: {
@@ -94,12 +190,12 @@ const TOOLS = {
     desc: "แก้ชื่อ/หัวข้อ/หมวดของช่อง",
     args: { channel: "id หรือชื่อ", name: "(ถ้ามี)", topic: "(ถ้ามี)", parent_id: "(ถ้ามี)" },
     async run(env, a, ctx) {
-      const ch = await resolveChannel(env, needArg(a, "channel"));
-      if ((await protectedSet(env)).has(ch)) throw new Error("ช่องนี้เป็นช่องที่ระบบป้องกันไว้");
+      const ch = await resolveChannelFull(env, needArg(a, "channel"));
+      if ((await protectedSet(env)).has(ch.id)) throw new Error("ช่องนี้เป็นช่องที่ระบบป้องกันไว้");
       const body = {};
       for (const k of ["name", "topic", "parent_id"]) if (a[k]) body[k] = a[k];
-      await dc(env, "PATCH", `/channels/${ch}`, body, `${ctx.role} agent: แก้ช่อง`);
-      return "แก้ไขแล้ว";
+      await dc(env, "PATCH", `/channels/${ch.id}`, body, `${ctx.role} agent: แก้ช่อง`);
+      return `แก้ไขแล้ว (${channelLabel(ch)})`;
     },
   },
   discord_create_role: {
@@ -170,16 +266,16 @@ const TOOLS = {
     },
   },
 
-  // ───── Discord: เสี่ยงสูง (เข้าคิว) ─────
+  // ───── Discord: เสี่ยงสูง (ต้องรออนุมัติ owner ผ่านปุ่ม — ไม่มีการทำอัตโนมัติ) ─────
   discord_delete_channel: {
     risk: "high", roles: ["ceo", "coo", "cto"],
-    desc: "ลบช่อง (ย้อนกลับไม่ได้ — เข้าคิวก่อน)",
-    args: { channel: "id หรือชื่อ", reason: "เหตุผล" },
+    desc: "ลบช่อง (ย้อนกลับไม่ได้ — ระบุชื่อเต็มเป๊ะหรือ id เท่านั้น ถ้า AI ริเริ่มเองต้องรออนุมัติ owner ก่อน)",
+    args: { channel: "id หรือชื่อเต็มของช่อง", reason: "เหตุผล" },
     async run(env, a, ctx) {
-      const ch = await resolveChannel(env, needArg(a, "channel"));
-      if ((await protectedSet(env)).has(ch)) throw new Error("ช่องนี้เป็นช่องที่ระบบป้องกันไว้");
-      await dc(env, "DELETE", `/channels/${ch}`, undefined, a.reason || `${ctx.role} agent`);
-      return "ลบแล้ว";
+      const ch = await resolveChannelFull(env, needArg(a, "channel"));
+      if ((await protectedSet(env)).has(ch.id)) throw new Error("ช่องนี้เป็นช่องที่ระบบป้องกันไว้");
+      await dc(env, "DELETE", `/channels/${ch.id}`, undefined, a.reason || `${ctx.role} agent`);
+      return `ลบช่อง ${channelLabel(ch)} เรียบร้อย`;
     },
   },
   discord_delete_role: {
@@ -267,17 +363,63 @@ const TOOLS = {
       return rows.map((r) => `- [${r.scope === "team" ? "ทีม" : r.scope === "role" ? "ของคุณ" : "ผู้ใช้"}] ${String(r.mtext).slice(0, 200)}`).join("\n");
     },
   },
+  memory_invalidate: {
+    risk: "low", roles: ROLES,
+    desc: "ยกเลิกความจำเก่าที่ผิด/ล้าสมัย (ใช้เมื่อ owner แก้ไขความเข้าใจเดิม) — ลบความจำที่ตรงคำค้น แล้วจดข้อสรุปใหม่แทน พร้อมแจ้งช่อง staff เพื่อความโปร่งใส จากนั้นให้ยึดข้อสรุปใหม่เสมอ",
+    args: { query: "คำค้นความจำที่จะยกเลิก", correction: "ข้อสรุปที่ถูกต้องตามปัจจุบัน" },
+    async run(env, a, ctx) {
+      const q = String(needArg(a, "query"));
+      const fix = String(needArg(a, "correction")).slice(0, 800);
+      const rows = await recall(env, { q, role: ctx.role, user: null, trusted: true, k: 10 });
+      const killable = rows.filter((r) => r.kind !== "episode" && r.kind !== "summary");
+      if (!killable.length) return `ไม่พบความจำที่ตรงกับ "${q}" — ถ้าเป็นเรื่องใหม่ ใช้ note_write จดได้เลย`;
+      const ids = killable.map((r) => r.id).filter((x) => Number.isFinite(x));
+      if (ids.length) await memRpc(env, "mem_delete_ids", { p_ids: ids });
+      await remember(env, {
+        scope: "team", role: ctx.role, user: null, kind: "decision",
+        key: `corrected:${q.slice(0, 60)}`,
+        text: `[แก้ไขความเข้าใจเดิม — ยึดข้อนี้แทน] ${fix}`,
+        importance: 5, public: true,
+      });
+      await postStaff(env, `🧹 **${ctx.role.toUpperCase()} ยกเลิกความจำเก่า ${ids.length} รายการ** (คำค้น: ${q})\nข้อสรุปใหม่: ${fix}`);
+      return `ยกเลิกความจำเก่า ${ids.length} รายการแล้ว และจดข้อสรุปใหม่แทน — จากนี้ให้ยึดข้อสรุปใหม่เสมอ ห้ามยกเรื่องเดิมมายืนยันซ้ำ`;
+    },
+  },
 
-  // ───── การทำงานระหว่างฝ่าย ─────
+  // ───── การทำงานระหว่างฝ่าย (Agent Mesh — ทุกตำแหน่งคุยกันเองได้) ─────
   delegate: {
-    risk: "low", roles: ["ceo"],
-    desc: "มอบงานให้ฝ่ายอื่น (coo|cto|cmo|chro) — hub-and-spoke: มีเฉพาะ CEO ที่มอบงานได้",
-    args: { role: "coo|cto|cmo|chro", goal: "งานที่ต้องทำ ระบุให้ชัด" },
-    async run(env, a) {
+    risk: "low", roles: ROLES,
+    desc: "มอบงานที่ต้องรับผิดชอบให้เพื่อนร่วมทีม (ceo|coo|cto|cmo|chro) — ทุกตำแหน่งมอบงานให้กันได้ (CEO เป็นผู้ตัดสินใจสูงสุดของเรื่องใหญ่)",
+    args: { role: "ceo|coo|cto|cmo|chro", goal: "งานที่ต้องทำ ระบุให้ชัด" },
+    async run(env, a, ctx) {
       const to = String(needArg(a, "role")).toLowerCase();
-      if (!["coo", "cto", "cmo", "chro"].includes(to)) throw new Error("role ไม่ถูกต้อง");
-      const row = await sb(env, "POST", "agent_tasks", { role: to, goal: String(needArg(a, "goal")).slice(0, 1500), source: "delegate" });
+      if (!ROLES.includes(to)) throw new Error("role ไม่ถูกต้อง");
+      if (to === ctx.role) throw new Error("มอบงานให้ตัวเองไม่ได้");
+      const row = await sb(env, "POST", "agent_tasks", { role: to, goal: `[มอบงานจาก ${String(ctx.role).toUpperCase()}] ${String(needArg(a, "goal")).slice(0, 1400)}`, source: "delegate", requester_role: ctx.role });
       return `มอบงานให้ ${to.toUpperCase()} แล้ว (#${row?.[0]?.id})`;
+    },
+  },
+  message_colleague: {
+    risk: "low", roles: ROLES,
+    desc: "ส่งข้อความ/ประสานงาน/แจ้งข้อมูลถึงเพื่อนร่วมทีม (ceo|coo|cto|cmo|chro) แบบไม่ต้องรอคำตอบ — ใช้บอกข้อมูล แจ้งเหตุการณ์ ขอความเห็นที่ไม่บล็อกงาน หรือทักประสานงานทั่วไป (ถ้าต้องการคำตอบเพื่อทำงานต่อใช้ ask_colleague)",
+    args: { role: "ceo|coo|cto|cmo|chro", message: "ข้อความถึงเพื่อนร่วมทีม ระบุบริบทให้ครบเพราะเขาไม่เห็นบทสนทนานี้" },
+    async run(env, a, ctx) {
+      const to = String(needArg(a, "role")).toLowerCase();
+      if (!ROLES.includes(to)) throw new Error("role ไม่ถูกต้อง");
+      if (to === ctx.role) throw new Error("ส่งให้ตัวเองไม่ได้");
+      // กันสแปมข้ามฝ่าย: เกิน 6 ข้อความ/ชม./ตำแหน่ง = ให้รวบรวมมาส่งครั้งเดียว
+      const since = encodeURIComponent(new Date(Date.now() - 36e5).toISOString());
+      const recent = (await sb(env, "GET", `agent_tasks?source=eq.colleague&requester_role=eq.${ctx.role}&created_at=gte.${since}&select=id`).catch(() => [])) ?? [];
+      if (recent.length >= 6) throw new Error(`คุณส่งข้อความข้ามฝ่ายไปแล้ว ${recent.length} ข้อความในชั่วโมงนี้ (เกินโควตา 6) — รวบรวมเรื่องที่จะสื่อสารแล้วส่งครั้งเดียว หรือรอสักครู่`);
+      const msg = String(needArg(a, "message")).slice(0, 1200);
+      await sb(env, "POST", "agent_tasks", {
+        role: to,
+        goal: `[ข้อความจาก ${String(ctx.role).toUpperCase()}] ${msg}\n(อ่านแล้วพิจารณาเอง: ต้องทำอะไร/ตอบกลับ/จดจำ — ถ้าไม่มีอะไรต้องทำหรือตอบ ให้ตอบสั้นๆ ว่า NOOP)`,
+        source: "colleague",
+        requester_role: ctx.role,
+        depth: 1,
+      });
+      return `ส่งข้อความถึง ${to.toUpperCase()} แล้ว (เขาจะได้รับในรอบถัดไป ไม่บล็อกงานที่คุณกำลังทำ)`;
     },
   },
   ask_colleague: {
@@ -348,7 +490,7 @@ const TOOLS = {
     args: { method: "POST|PUT|PATCH|DELETE", path: "เส้นทาง", body: "JSON object (ถ้ามี)" },
     async run(env, a) {
       const method = String(needArg(a, "method")).toUpperCase();
-      if (!["POST", "PUT", "PATCH", "DELETE"].includes(method)) throw new Error("method ไม่ถูกต้อง");
+      if (![["POST", "PUT", "PATCH", "DELETE"]].includes(method)) throw new Error("method ไม่ถูกต้อง");
       const out = await cfApi(env, method, String(needArg(a, "path")), a.body);
       return JSON.stringify(out).slice(0, 1800);
     },
@@ -397,9 +539,11 @@ async function cfApi(env, method, path, body) {
 
 async function postStaff(env, message) {
   const cfg = await getConfig(env);
+  // ด่านตรวจขาออก: กัน JSON ดิบ/secret/รูปแบบเพี้ยนออกไปหา owner
+  const safe = await safeText(env, message, { where: "staff" });
   if (cfg.staff_channel_id && env.DISCORD_BOT_TOKEN) {
     try {
-      return await sendMessage(env, cfg.staff_channel_id, message, "staff report");
+      return await sendMessage(env, cfg.staff_channel_id, safe, "staff report");
     } catch (e) {
       console.error("postStaff failed:", e.message);
     }
@@ -409,7 +553,7 @@ async function postStaff(env, message) {
       await fetch(env.DISCORD_WEBHOOK_URL, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: "ORDIVERITH C-Suite", content: String(message).slice(0, 1900) }),
+        body: JSON.stringify({ username: "ORDIVERITH C-Suite", content: safe.slice(0, 1900) }),
       });
     } catch (e) {
       console.error("webhook failed:", e.message);
@@ -423,12 +567,16 @@ function toolsFor(role, { trusted = true } = {}) {
 }
 function describeTools(tools) {
   return tools
-    .map(([name, t]) => `- ${name}(${JSON.stringify(t.args)}) — ${t.desc}${t.risk === "high" ? ` [ความเสี่ยงสูง: เข้าคิว ${QUEUE_DELAY_MIN} นาที]` : ""}`)
+    .map(([name, t]) => `- ${name}(${JSON.stringify(t.args)}) — ${t.desc}${t.risk === "high" ? " [เสี่ยงสูง: ถ้า AI ริเริ่มเองต้องขออนุมัติ owner ผ่านปุ่มก่อน — รอจนกว่าจะกดอนุมัติ ไม่มีการทำอัตโนมัติ]" : ""}`)
     .join("\n");
 }
 
-// ───── รันเครื่องมือ (มีคิวงานเสี่ยงสูง) ─────
-async function execTool(env, role, name, args, { trusted = true, fromQueue = false, taskId = null } = {}) {
+// ───── รันเครื่องมือ (Smart Approval) ─────
+// กฎ (owner กำหนด 20-21 ธ.ค. 2026):
+//   · owner สั่งตรง (opts.direct) + เครื่องมือเสี่ยงสูง → ทำทันที + แจ้งยืนยันผลที่ช่อง staff (ไม่ต้องขออนุมัติ)
+//   · AI ริเริ่มเอง + เครื่องมือเสี่ยงสูง          → ขออนุมัติผ่านการ์ด GUI ปุ่มกด แล้วรอเท่านั้น (ไม่มีการทำอัตโนมัติ)
+//   · ความเสี่ยงต่ำ                                    → ทำได้เลย
+async function execTool(env, role, name, args, { trusted = true, fromQueue = false, taskId = null, direct = false } = {}) {
   const tool = TOOLS[name];
   const a = args && typeof args === "object" ? args : {};
   try {
@@ -436,13 +584,17 @@ async function execTool(env, role, name, args, { trusted = true, fromQueue = fal
     if (!tool.roles.includes(role)) throw new Error(`${role.toUpperCase()} ไม่มีสิทธิ์ใช้ ${name}`);
     if (!trusted && !tool.memberSafe) throw new Error("คำขอนี้ไม่มีสิทธิ์ใช้เครื่องมือนี้");
     if (tool.risk === "high" && !fromQueue) {
-      const after = new Date(Date.now() + QUEUE_DELAY_MIN * 6e4).toISOString();
-      const id = (await sb(env, "POST", "agent_pending", {
-        role, tool: name, args: a, reason: String(a.reason ?? "").slice(0, 300), execute_after: after,
-      }))?.[0]?.id;
-      await postStaff(env, `⏳ **${role.toUpperCase()}** ขอทำ \`${name}\` ${JSON.stringify(a).slice(0, 300)}\nจะดำเนินการเองอัตโนมัติใน ${QUEUE_DELAY_MIN} นาที — owner ยกเลิกได้ด้วย \`/veto id:${id}\``);
+      // 1) คำสั่งจากมนุษย์ (owner) โดยตรง — ทำทันที แล้วยืนยันผลแบบชัดเจน (ไม่ต้องขออนุมัติ)
+      if (direct) {
+        const out = await tool.run(env, a, { role, taskId });
+        await audit(env, role, name, a, true, `direct: ${out}`);
+        await postStaff(env, `✅ **ทำตามคำสั่ง owner แล้ว** — ${String(role).toUpperCase()} ${describeAction(name, a)}\nผลลัพธ์: ${String(out).slice(0, 300)}`);
+        return String(out).slice(0, 1800);
+      }
+      // 2) AI ริเริ่มเอง — ขออนุมัติผ่านปุ่ม GUI แล้วรอเท่านั้น (ไม่มีการทำอัตโนมัติ)
+      const { id } = await createPending(env, { role, tool: name, args: a, reason: a.reason });
       await audit(env, role, name, a, true, `queued #${id}`);
-      return `เข้าคิวแล้ว #${id} จะดำเนินการอัตโนมัติใน ${QUEUE_DELAY_MIN} นาที`;
+      return `ขออนุมัติแล้ว #${id} — การ์ดอนุมัติถูกส่งไปช่อง staff แล้ว ระบบจะรอจนกว่า owner จะกดอนุมัติเท่านั้น (ไม่มีการทำอัตโนมัติ) ตอนนี้ให้เล่าให้ผู้ใช้ทราบว่าทีมเสนอเรื่องนี้และกำลังรอการอนุมัติ`;
     }
     const out = await tool.run(env, a, { role, taskId });
     await audit(env, role, name, a, true, out);
@@ -453,4 +605,4 @@ async function execTool(env, role, name, args, { trusted = true, fromQueue = fal
   }
 }
 
-export { TOOLS, describeTools, execTool, postStaff, toolsFor };
+export { TOOLS, describeTools, execTool, postStaff, toolsFor, resolveChannelFull };
