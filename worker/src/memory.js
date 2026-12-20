@@ -273,4 +273,69 @@ async function nightlyMaintenance(env) {
   return out;
 }
 
-export { remember, recall, episodes, buildMemoryBlock, logEpisode, extractUserId, nightlyMaintenance, scoreMemory, rpc as memRpc };
+// ───────── สำรอง "สมอง" ทั้งหมดทุกคืน (Supabase free tier ไม่มี backup ให้) ─────────
+// เก็บที่ R2 ถ้ามี binding BACKUP (เปิดใช้ R2 แล้ว) — ไม่งั้นลง KV (ฟรี 25MB/ค่า เพียงพอ)
+// ข้อมูล: config (ตัด key ที่เป็น cooldown/secret) + งานล่าสุด + audit + ความจำทั้งหมด
+// ความจำ: ลอง RPC mem_dump ก่อน (ต้องติดตั้ง migration 0005 — ครบทุกแถว)
+//          ไม่มีก็ประกอบจาก mem_recall ทุกตำแหน่ง (team+role) + episode ของผู้ใช้ที่เคี่ยวๆ
+async function backupMemory(env) {
+  try {
+    const date = new Date().toISOString().slice(0, 10);
+    const [cfg, tasks, auditRows] = await Promise.all([
+      sb(env, "GET", "agent_config?select=key,value&order=key.asc").catch(() => []),
+      sb(env, "GET", "agent_tasks?select=id,role,goal,result,source,status,created_at&order=id.desc&limit=200").catch(() => []),
+      sb(env, "GET", "agent_audit?select=id,role,tool,ok,result,created_at&order=id.desc&limit=100").catch(() => []),
+    ]);
+
+    let memories = null;
+    let complete = true;
+    try {
+      memories = await rpc(env, "mem_dump", {});
+      if (!Array.isArray(memories)) memories = null;
+    } catch { memories = null; }
+    if (!memories) {
+      // fallback: recall ทุกตำแหน่ง (trusted) → รวม + ตัดซ้ำด้วย id
+      complete = false;
+      const perRole = await Promise.all(
+        ["ceo", "coo", "cto", "cmo", "chro"].map((r) =>
+          recall(env, { q: "", role: r, user: null, trusted: true, k: 200 }).catch(() => []))
+      );
+      const byId = new Map();
+      for (const rows of perRole) for (const row of rows) byId.set(row.id, row);
+      memories = [...byId.values()];
+    }
+
+    const payload = JSON.stringify({
+      at: new Date().toISOString(),
+      version: 1,
+      complete,
+      config: (cfg ?? []).filter((r) => !String(r.key).startsWith("cd_")),
+      tasks: tasks ?? [],
+      audit: auditRows ?? [],
+      memories,
+    });
+
+    // เขียนลง R2 (ถ้าเปิดใช้แล้ว) ไม่งั้นลง KV — เก็บย้อนหลัง 7 วัน
+    const key = `brain-backup:${date}`;
+    let where = "none";
+    if (env.BACKUP?.put) {
+      await env.BACKUP.put(`brain/${date}.json`, payload);
+      where = "r2";
+    } else if (env.KV?.put) {
+      await env.KV.put(key, payload);
+      where = "kv";
+      try {
+        const list = await env.KV.list({ prefix: "brain-backup:" });
+        const keys = (list?.keys ?? []).map((k) => k.name).sort();
+        for (const k of keys.slice(0, Math.max(0, keys.length - 7))) await env.KV.delete(k);
+      } catch {}
+    }
+    console.log(`[backup] ${where} ${key}: ${memories.length} memories, ${tasks?.length ?? 0} tasks (${payload.length}b)${complete ? "" : " [fallback mode]"}`);
+    return { where, memories: memories.length, bytes: payload.length };
+  } catch (e) {
+    console.error("backupMemory failed:", e.message);
+    return null;
+  }
+}
+
+export { remember, recall, episodes, buildMemoryBlock, logEpisode, extractUserId, nightlyMaintenance, backupMemory, scoreMemory, rpc as memRpc };

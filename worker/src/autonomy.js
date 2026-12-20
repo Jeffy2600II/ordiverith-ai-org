@@ -10,8 +10,9 @@
 //     04:00 UTC (11:00 ไทย)  CMO  คิดไอเดียเติบโต
 //     10:00 UTC (17:00 ไทย)  CHRO ดูแลชุมชน
 //   กลางคืนไทย (19:00-05:00 ไทย) ไม่มีรอบตรวจเลย — ให้ทีมพัก
+//   + รอบวิจัย 09:00 UTC (16:00 ไทย) จ-ศ หมุนเวียนตำแหน่ง (ดู research.js)
 //
-// 20:00 UTC (03:00 ไทย) = งานบ้าน: กลั่น episode เก่าเป็นข้อเท็จจริง + รวมโน้ตเก่า + mem_maintain
+// 20:00 UTC (03:00 ไทย) = งานบ้าน: กลั่น episode เก่าเป็นข้อเท็จจริง + รวมโน้ตเก่า + สำรอง "สมอง" + mem_maintain
 import { sb, getConfig, setConfig } from "./db.js";
 import { dc } from "./dc.js";
 import { COMMANDS, COMMANDS_VERSION } from "./commands.js";
@@ -19,7 +20,8 @@ import { processTask } from "./agent.js";
 import { guardedExec, postStaff } from "./guard.js";
 import { pingSupabase } from "./supabase.js";
 import { refreshGroqModels } from "./models.js";
-import { nightlyMaintenance } from "./memory.js";
+import { nightlyMaintenance, backupMemory } from "./memory.js";
+import { researchTick } from "./research.js";
 
 async function tick(env, now = Date.now()) {
   if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_KEY) return;
@@ -47,6 +49,7 @@ async function tick(env, now = Date.now()) {
 
   await processPending(env).catch((err) => console.error("pending failed:", err.message));
   await heartbeat(env, time).catch((err) => console.error("heartbeat failed:", err.message));
+  await researchTick(env, time).catch((err) => console.error("research failed:", err.message));
 
   // ประมวลผลงาน open (เรียง owner ก่อน — ตอบคนจริงให้เร็วที่สุด)
   const nowIso = new Date().toISOString();
@@ -66,6 +69,8 @@ async function nightlyJob(env, time) {
   if (last && Date.now() - last < 20 * 36e5) return;
   await setConfig(env, "mem_last_nightly", new Date().toISOString());
   const out = await nightlyMaintenance(env);
+  // สำรอง "สมอง" (config + งาน + audit + ความจำทั้งหมด) ไป KV/R2 ทุกคืน — เก็บย้อนหลัง 7 วัน
+  await backupMemory(env).catch((err) => console.error("backup failed:", err.message));
   // บีบประวัติบทสนทนาของงานเก่า (เก็บ result ไว้ใช้ทำ reply chain)
   const iso = encodeURIComponent(new Date(Date.now() - 7 * 864e5).toISOString());
   await sb(env, "PATCH", `agent_tasks?status=in.(done,failed)&created_at=lt.${iso}&steps=gt.0`, { history: [] }, "return=minimal").catch(() => {});
