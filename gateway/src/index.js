@@ -109,16 +109,16 @@ async function onMessage(msg) {
   seen.add(msg.id); if (seen.size > 50) seen.delete(seen.values().next().value);
   const clean = msg.content.replace(/<@!?[0-9]+>/g, "").trim();
   if (!clean) return;
-  rest.request("POST", `/channels/${msg.channel_id}/typing").catch(() => {});
+  rest.request("POST", `/channels/${msg.channel_id}/typing`).catch(() => {});
   const m = clean.match(/^(ceo|coo|cto|cmo|chro)\b/i);
   // v6: บริบทบทสนทนาจากข้อความจริงในช่อง (ส่งให้ Worker แทนการดึงประวัติจาก DB)
-  const channelContext = await channelContext(msg.channel_id, msg.id);
+  const ctx = await channelContext(msg.channel_id, msg.id);
   const reply = (content, ref) => rest.request("POST", `/channels/${msg.channel_id}/messages`,
     { content: content.slice(0, 1900), allowed_mentions: { parse: [] }, ...(ref ? { message_reference: { message_id: msg.id } } : {}) }).catch((e) => log.error("[reply]", e.message));
   try {
     const r = await fetch(WORKER_BASE + "/internal/task", {
       method: "POST", headers: { "Content-Type": "application/json", "x-internal-secret": SECRET }, signal: AbortSignal.timeout(40000),
-      body: JSON.stringify({ role: m ? m[1].toLowerCase() : undefined, channel_context: channelContext, question: clean.replace(/^(ceo|coo|cto|cmo|chro)\b\s*/i, ""), user_id: msg.author.id, username: String(msg.author.username || "").slice(0, 32), channel_id: msg.channel_id, message_id: msg.id }),
+      body: JSON.stringify({ role: m ? m[1].toLowerCase() : undefined, channel_context: ctx, question: clean.replace(/^(ceo|coo|cto|cmo|chro)\b\s*/i, ""), user_id: msg.author.id, username: String(msg.author.username || "").slice(0, 32), channel_id: msg.channel_id, message_id: msg.id }),
     });
     if (!r.ok) throw new Error("worker " + r.status);
     const out = await r.json();
