@@ -358,7 +358,7 @@ async function recordUsage(env, modelName, tokens, isErr) {
       }
       throw new Error(lastErr);
     }
-
+  
 
 function geminiProvider(env, model = {}) {
   return {
@@ -443,7 +443,7 @@ async function toolChat(env, { system, messages, tools, maxTokens = 2000 }) {
   const extra = String(LIVE_CFG.groq_models || "").split(",").map((x) => x.trim()).filter(Boolean);
   let avail = [];
   try { avail = Array.isArray(LIVE_CFG.groq_available) ? LIVE_CFG.groq_available : JSON.parse(LIVE_CFG.groq_available || "[]"); } catch {}
-  const models = [...new Set([...GROQ_MODELS, ...extra, ...GROQ_PREFERRED.filter((x) => avail.includes(x)])];
+  const models = [...new Set([...GROQ_MODELS, ...extra, ...GROQ_PREFERRED.filter((x) => avail.includes(x))])];
   const attempts = [];
   for (const modelName of models) {
     const short = modelName.split("/").pop();
