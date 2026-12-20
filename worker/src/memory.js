@@ -1,17 +1,16 @@
-// worker/src/memory.js — ระบบความจำของ ORDIVERITH (สร้างใหม่ 20 ธ.ค. 2026)
+// worker/src/memory.js — ระบบความจำของ ORDIVERITH (v6, 20 ธ.ค. 2026 เย็น)
 //
-// สถาปัตยกรรม 3 ชั้น:
-//   1) ความจำระยะยาว (semantic)  — ตาราง agent_memory ผ่าน RPC mem_*
-//      - scope="role"  : ความจำส่วนตัวของแต่ละตำแหน่ง (คนอื่นมองไม่เห็น)
-//      - scope="team"  : ความจำส่วนกลางทั้งองค์กร (ทุกตำแหน่งใช้ร่วม)
-//      - scope="user"  : ข้อเท็จจริง/ความชอบของผู้ใช้แต่ละคน
-//   2) ความจำตอนสนทนา (episodic) — kind="episode" TTL 72 ชม. บันทึกอัตโนมัติทุกงานที่ตอบผู้ใช้
-//      ใช้ต่อบทสนทนา ("เมื่อกี้เขาถามอะไร ตอบไปอะไร") โดยไม่ต้องเสียพื้นที่เก็บของดิบ
-//   3) การกลั่นกลางคืน (distill) — รวม episode เก่าเป็นข้อเท็จจริงสั้นๆ แล้วลบต้นฉบับ
-//      = "เก็บแบบบีบอัด" ตามแนวคิด memory ของ AI จริง
+// หลักการใหม่ (owner สั่ง 20 ธ.ค. เย็น): ความจำเก็บ "เฉพาะข้อมูลพื้นฐานสำหรับการทำงานของ AI"
+//   ไม่เก็บบทสนทนา/คำตอบที่ AI ตอบผู้ใช้ (ต้นเหตุที่คำถามเดิมได้คำตอบเดิมเป๊ะ + ข้อมูลอาจผิดแล้วยังเอามาตอบซ้ำ)
+//   บทสนทนาดูได้จาก Discord อยู่แล้ว — ระบบไม่ต้องเก็บซ้ำ
+//
+// โครงสร้างที่เหลือ (ความจำเชิงความหมาย ผ่าน RPC mem_*):
+//   - scope="role" : ความจำส่วนตัวของแต่ละตำแหน่ง (คนอื่นมองไม่เห็น)
+//   - scope="team" : ความจำส่วนกลางทั้งองค์กร (แผน ข้อตกลง กติกา บทเรียน)
+//   - scope="user" : ความชอบ/ข้อเท็จจริงของผู้ใช้รายคน
+//   + รอบกลางคืน: รวมโน้ตเก่าเป็นสรุป (compact) + ล้างหมดอายุ (maintain)
 //
 // หมายเหตุสำคัญ: sb_secret key เข้าตาราง agent_memory ตรงๆ ไม่ได้ (RLS) ต้องผ่าน RPC mem_*
-// ซึ่งเป็น SECURITY DEFINER — ทุกการอ่าน/เขียนความจำในไฟล์นี้จึงเรียกผ่าน RPC เท่านั้น
 import { sb, getConfig, audit } from "./db.js";
 import { chatModel } from "./models.js";
 
@@ -94,16 +93,6 @@ async function recall(env, { q = "", role = "ceo", user = null, trusted = true, 
     .slice(0, k);
 }
 
-async function episodes(env, { user, hours = 24, n = 4 } = {}) {
-  if (!user) return [];
-  try {
-    return (await rpc(env, "mem_episodes", { p_user: user, p_hours: hours, p_n: n })) ?? [];
-  } catch (e) {
-    console.error("mem_episodes failed:", e.message);
-    return [];
-  }
-}
-
 // ───────── สกัด user id จากงาน (member ฝัง <@id> ใน goal / owner ใช้ owner_id) ─────────
 function extractUserId(task, cfg) {
   const m = String(task.goal ?? "").match(/<@!?(\d+)>/);
@@ -116,25 +105,19 @@ function extractUsername(task) {
 }
 
 // ───────── บล็อกความจำสำหรับยัดเข้า system prompt ─────────
-// หลักการ (owner กำหนด 21 ธ.ค. 2026 — แก้ปัญหา "AI ถูกล้างสมอง/ยึดติวิธีเดิม"):
-//   · ความจำ = บันทึกในอดีต ไม่ใช่ความจริงปัจจุบัน → ใส่วันที่ให้เห็นเสมอ + ป้ายเตือน "อาจล้าสมัย"
-//   · บทสนทนาเก่า (episode) ฉีดเฉพาะที่ "เกี่ยวข้องกับคำถามปัจจุบัน" เท่านั้น — ห้ามเอาเรื่องเก่าไม่เกี่ยว
-//     มายัดทุกครั้ง (เคยทำให้ AI เสนอลบช่องซ้ำๆ จากบทสนทนาเดิม) + ระบุชัดว่าเป็นบริบท ห้ามนำไปเสนอทำซ้ำ
 function fmtDate(iso) {
   const d = new Date(iso);
   if (!Number.isFinite(d.getTime())) return "";
   return d.toLocaleDateString("th-TH", { day: "numeric", month: "short" });
 }
 
+// v6: ไม่มีการฉีดบทสนทนาเก่า (episode) กลับเข้า prompt อีกต่อไป — บริบทต่อเนื่องมาจากข้อความจริงในช่อง Discord
 async function buildMemoryBlock(env, { role, task, cfg, budgetChars = 2000 } = {}) {
   const goal = String(task.goal ?? "");
   const userId = extractUserId(task, cfg);
   const trusted = task.source !== "member";
 
-  const [facts, eps] = await Promise.all([
-    recall(env, { q: goal, role, user: userId, trusted, k: 8 }),
-    episodes(env, { user: userId, hours: 48, n: 8 }),
-  ]);
+  const facts = await recall(env, { q: goal, role, user: userId, trusted, k: 8 });
 
   let out = "";
   if (facts.length) {
@@ -151,19 +134,6 @@ async function buildMemoryBlock(env, { role, task, cfg, budgetChars = 2000 } = {
       out += `\n\nความจำระยะยาวที่เกี่ยวข้องกับงานนี้ (บันทึกจากอดีต — อาจล้าสมัย ถ้าขัดกับข้อมูลสดหรือคำพูดล่าสุดของผู้ใช้ ให้ถือของใหม่กว่าเสมอ และห้ามใช้ความจำเพียงลำพัดยืนยันว่าตอนนี้ "มี/ไม่มี" อะไร — เช็คของจริงด้วยเครื่องมือก่อน):\n${used.join("\n")}`;
     }
   }
-  if (eps.length) {
-    // กรองเฉพาะ episode ที่เกี่ยวข้องกับคำถามปัจจุบันจริงๆ (คะแนน n-gram ทับซ้อน) — กันเรื่องเก่าไม่เกี่ยวหลุดเข้ามาปั่นพฤติกรรม
-    const rel = eps
-      .map((e) => ({ e, s: scoreMemory({ ...e, mtext: e.text ?? e.mtext, importance: 2, kind: "episode" }, goal) }))
-      .filter((x) => x.s >= 2.5)
-      .sort((a, b) => b.s - a.s)
-      .slice(0, 3)
-      .map((x) => x.e);
-    if (rel.length) {
-      const lines = rel.map((e) => `- ${clip(e.text ?? e.mtext, 180)}`);
-      out += `\n\nบทสนทนาเก่าที่เกี่ยวข้องกับเรื่องนี้ (บริบทเพื่อความต่อเนื่องเท่านั้น — ห้ามนำเรื่องเก่าไปเสนอทำซ้ำ/ถามซ้ำ/เสนอลบหรือแก้อะไรเอง เว้นแต่ผู้ใช้จะถามถึงเรื่องนั้นเอง):\n${lines.join("\n")}`;
-    }
-  }
 
   // งานรอบตรวจ (heartbeat/daily) ให้เห็นภาพรวมกิจกรรมล่าสุดของทั้งเซิร์ฟเวอร์ด้วย
   if (task.source === "heartbeat" || task.source === "daily") {
@@ -175,85 +145,6 @@ async function buildMemoryBlock(env, { role, task, cfg, budgetChars = 2000 } = {
     } catch {}
   }
   return out;
-}
-
-// ───────── บันทึก episode อัตโนมัติหลังงานผู้ใช้จบ ─────────
-async function logEpisode(env, task, answer, cfg) {
-  if (task.source !== "owner" && task.source !== "member") return; // เฉพาะงานที่ตอบคนจริง
-  const body = String(answer ?? "").trim();
-  if (!body || body.toUpperCase().startsWith("NOOP") || body.length < 15) return;
-  const userId = extractUserId(task, cfg);
-  if (!userId) return;
-  const who = extractUsername(task);
-  const goal = clip(String(task.goal ?? "").replace(/^\[สมาชิก[^\]]*\]\s*/, ""), 180);
-  await remember(env, {
-    scope: "user",
-    role: task.role,
-    user: userId,
-    kind: "episode",
-    text: `${who ? `${who} ` : ""}ถาม: ${goal}\n${String(task.role).toUpperCase()} ตอบ: ${clip(body, 320)}`,
-    ttlHours: 72,
-    sourceTask: task.id,
-  });
-}
-
-// ───────── การกลั่นกลางคืน: episode เก่า → ข้อเท็จจริง ─────────
-const DISTILL_PROMPT = `คุณคือระบบกลั่นความจำขององค์กร AI ให้เปลี่ยน "บันทึกบทสนทนา" ด้านล่างให้เป็นข้อเท็จจริงถาวรที่ควรจำระยะยาว
-เก็บเฉพาะ: ความชอบ/ความต้องการของเจ้าของหรือสมาชิก, ข้อตกลง/การตัดสินใจ, แผนที่ยังใช้อยู่, ข้อกำหนดของเซิร์ฟเวอร์
-ทิ้ง: คำถามทั่วไปที่ถามแล้วจบ, คำตอบที่เป็นข้อมูลชั่วคราว, เรื่องที่คุยแล้วไม่มีผลต่ออนาคต
-ถ้าไม่มีอะไรควรจำเลย ตอบ {"facts":[]}
-ตอบเป็น JSON เดียว: {"facts":[{"scope":"team หรือ user","text":"ข้อเท็จจริงสั้นกระชับ 1-2 ประโยค","importance":1-5}]} ห้ามมีข้อความอื่น`;
-
-async function distillMemories(env) {
-  let old;
-  try {
-    old = (await rpc(env, "mem_old_episodes", { p_limit: 40, p_older_hours: 24 })) ?? [];
-  } catch (e) {
-    console.error("mem_old_episodes failed:", e.message);
-    return { distilled: 0 };
-  }
-  if (!old.length) return { distilled: 0 };
-
-  const input = old.map((e) => `- ${clip(e.text ?? e.mtext, 400)}`).join("\n").slice(0, 9000);
-  let facts = [];
-  try {
-    const { text } = await chatModel(env, {
-      system: DISTILL_PROMPT,
-      messages: [{ role: "user", content: input }],
-      temperature: 0.2,
-      maxTokens: 900,
-    });
-    const j = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
-    facts = Array.isArray(j.facts) ? j.facts.slice(0, 12) : [];
-  } catch (e) {
-    console.error("distill model failed:", e.message);
-    return { distilled: 0 };
-  }
-
-  const cfg = await getConfig(env).catch(() => ({}));
-  let saved = 0;
-  for (const f of facts) {
-    const t = clip(f.text, 400);
-    if (t.length < 10) continue;
-    const r = await remember(env, {
-      scope: f.scope === "user" ? "user" : "team",
-      role: null,
-      user: cfg.owner_id,
-      kind: /ชอบ|ต้องการ|pref/i.test(t) ? "pref" : "fact",
-      text: t,
-      importance: Number(f.importance) || 3,
-      public: f.scope !== "user",
-      ttlHours: 60 * 24, // ข้อเท็จจริงอยู่ได้ ~2 เดือน แล้วให้รอบ merge ทับซ้ำ
-    });
-    if (r) saved++;
-  }
-
-  // ลบ episode ที่กลั่นแล้ว (ทั้งที่สกัดได้และไม่ได้ — ต้นทุนเก็บต่ำแต่ไม่ต้องการของเก่าค้าง)
-  const ids = old.map((e) => e.id).filter((x) => Number.isFinite(x));
-  if (ids.length) {
-    try { await rpc(env, "mem_delete_ids", { p_ids: ids }); } catch (e) { console.error("mem_delete_ids failed:", e.message); }
-  }
-  return { distilled: saved, removed: ids.length };
 }
 
 // ───────── รวมความจำ role เก่าๆ เป็นสรุปเดียว (กันบวม) ─────────
@@ -285,9 +176,10 @@ async function compactRoleMemories(env) {
 }
 
 // ───────── งานบ้านกลางคืน (เรียกจาก autonomy tick) ─────────
+// v6: งานบ้านกลางคืนเหลือ 2 อย่าง — รวมโน้ตเก่าเป็นสรุป + ล้างความจำหมดอายุ
+//   (ไม่มีการกลั่น episode อีกต่อไป เพราะเราไม่เก็บบทสนทนาของผู้ใช้แล้ว)
 async function nightlyMaintenance(env) {
-  const out = { distilled: 0 };
-  try { out.distill = await distillMemories(env); } catch (e) { console.error("distill failed:", e.message); }
+  const out = { compacted: true };
   try { await compactRoleMemories(env); } catch (e) { console.error("compact failed:", e.message); }
   try { await rpc(env, "mem_maintain", { p_max: 500 }); } catch (e) { console.error("mem_maintain failed:", e.message); }
   return out;
@@ -296,14 +188,12 @@ async function nightlyMaintenance(env) {
 // ───────── สำรอง "สมอง" ทั้งหมดทุกคืน (Supabase free tier ไม่มี backup ให้) ─────────
 // เก็บที่ R2 ถ้ามี binding BACKUP (เปิดใช้ R2 แล้ว) — ไม่งั้นลง KV (ฟรี 25MB/ค่า เพียงพอ)
 // ข้อมูล: config (ตัด key ที่เป็น cooldown/secret) + งานล่าสุด + audit + ความจำทั้งหมด
-// ความจำ: ลอง RPC mem_dump ก่อน (ต้องติดตั้ง migration 0005 — ครบทุกแถว)
-//          ไม่มีก็ประกอบจาก mem_recall ทุกตำแหน่ง (team+role) + episode ของผู้ใช้ที่เคี่ยวๆ
 async function backupMemory(env) {
   try {
     const date = new Date().toISOString().slice(0, 10);
     const [cfg, tasks, auditRows] = await Promise.all([
       sb(env, "GET", "agent_config?select=key,value&order=key.asc").catch(() => []),
-      sb(env, "GET", "agent_tasks?select=id,role,goal,result,source,status,created_at&order=id.desc&limit=200").catch(() => []),
+      sb(env, "GET", "agent_tasks?select=id,role,source,status,created_at&order=id.desc&limit=200").catch(() => []),
       sb(env, "GET", "agent_audit?select=id,role,tool,ok,result,created_at&order=id.desc&limit=100").catch(() => []),
     ]);
 
@@ -358,4 +248,4 @@ async function backupMemory(env) {
   }
 }
 
-export { remember, recall, episodes, buildMemoryBlock, logEpisode, extractUserId, nightlyMaintenance, backupMemory, scoreMemory, rpc as memRpc };
+export { remember, recall, buildMemoryBlock, extractUserId, extractUsername, nightlyMaintenance, backupMemory, scoreMemory, rpc as memRpc };
