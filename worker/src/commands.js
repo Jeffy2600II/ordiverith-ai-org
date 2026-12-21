@@ -1,5 +1,5 @@
-// worker/src/commands.js — slash commands (v4: เพิ่ม /meetings ดูผลที่ประชุม)
-const COMMANDS_VERSION = "v4";
+// worker/src/commands.js — slash commands (v5: เพิ่ม /initiatives ดูโครงการบริษัทขับเคลื่อนตัวเอง)
+const COMMANDS_VERSION = "v5";
 
 const ROLES = [
   { name: "ceo", value: "ceo" },
@@ -22,6 +22,7 @@ const COMMANDS = [
   { name: "status", description: "🟢 ตรวจสถานะระบบ AI C-Suite" },
   { name: "actions", description: "⏳ ดูรายการงานเสี่ยงสูงที่รออนุมัติ (owner)" },
   { name: "meetings", description: "📋 ดูผลการประชุมล่าสุดของทีม AI" },
+  { name: "initiatives", description: "🗂️ ดูโครงการทั้งหมดของบริษัท AI (เสนอ→เดินหน้า→เสร็จ)" },
   { name: "veto", description: "🛑 ยกเลิกรายการที่รออนุมัติ (owner)", options: [{ name: "id", description: "หมายเลขรายการ", type: 4, required: true }] },
   { name: "approve", description: "✅ อนุมัติรายการในคิวให้ทำทันที (owner)", options: [{ name: "id", description: "หมายเลขรายการ", type: 4, required: true }] },
 ];

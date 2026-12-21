@@ -19,6 +19,7 @@ import { describePendingRow, lockPendingCard } from "./approval.js";
 import { describeAction, safeText } from "./outguard.js";
 import { workingApprovalCard, decidedApprovalCard } from "./components.js";
 import { recentMeetings, describeMeetingRow } from "./meetings.js";
+import { recentInitiatives, describeInitiativeRow } from "./initiatives.js";
 import { handleDashboard } from "./dashboard.js";
 
 // ─── Endpoint ภายใน (เรียกจาก gateway บน Render — ต้องมี INTERNAL_SECRET) ───
@@ -253,6 +254,14 @@ async function handleCommandCore(interaction, env, ctx) {
         rows.length
           ? `**📋 ที่ประชุมล่าสุดของทีม AI** — ทุกเรื่องสำคัญตัดสินด้วยเสียงข้างมาก (เห็นด้วย ≥ 3 จาก 5 ตำแหน่ง)\n` + rows.map((r) => describeMeetingRow(r)).join("\n")
           : "ยังไม่มีการประชุม — ทีม AI เปิดวาระได้ด้วย call_meeting เมื่อมีเรื่องสำคัญ"
+      );
+    }
+    case "initiatives": {
+      const rows = await recentInitiatives(env, 10).catch(() => []);
+      return visible(
+        rows.length
+          ? `**🗂️ โครงการของบริษัท AI** — บริษัทขับเคลื่อนตัวเอง: เสนอ → อนุมัติ → kick-off → เสร็จ\n` + rows.map((r) => describeInitiativeRow(r)).join("\n")
+          : "ยังไม่มีโครงการ — ทีม AI เสนอได้ด้วย propose_initiative และ CEO จะทบทวนในประชุมวางแผนทุกจันทร์ 09:00"
       );
     }
     case "approve": {
