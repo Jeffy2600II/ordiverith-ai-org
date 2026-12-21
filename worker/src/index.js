@@ -1,11 +1,11 @@
-// worker/src/index.js — จุดเข้า Worker (v6, 20 ธ.ค. 2026 เย็น)
+// worker/src/index.js — จุดเข้า Worker (v6, 20 ธ.ค. 2026 เย็น + v7 /initiatives)
 // ใหม่ใน v6:
 //   · หน้าต่างอินเทอร์แอคทีฟ: ปุ่มถูก "ล็อคทันที" หลังกด (type 7 UPDATE_MESSAGE + disabled)
 //     รองรับ 2 เส้นทาง: Discord ยิงตรงมาที่ Worker (Interactions Endpoint URL)
 //     หรือ Gateway รับ INTERACTION_CREATE แล้วส่งต่อมาที่ /internal/interaction — ครอบคลุมทุกการตั้งค่า
 //   · บริบทบทสนทนา = ข้อความจริงล่าสุดในช่อง Discord (gateway ส่งมา) — เลิกดึงจาก DB
 //   · แดชบอร์ดเว็บพื้นฐาน (GET /) — ดูสถานะ AI ทำงานไหม ทำอะไร ตามที่ owner สั่ง
-//   · คำสั่ง /meetings — ดูผลที่ประชุมล่าสุด
+//   · คำสั่ง /meetings — ดูผลที่ประชุมล่าสุด · v7: /initiatives — ดูโครงการบริษัทขับเคลื่อนตัวเอง
 import { verifyDiscordSignature } from "./verify.js";
 import { selfTest } from "./models.js";
 import { resolveRole } from "./prompts.js";
@@ -19,6 +19,7 @@ import { describePendingRow, lockPendingCard } from "./approval.js";
 import { describeAction, safeText } from "./outguard.js";
 import { workingApprovalCard, decidedApprovalCard } from "./components.js";
 import { recentMeetings, describeMeetingRow } from "./meetings.js";
+import { recentInitiatives, describeInitiativeRow } from "./initiatives.js";
 import { handleDashboard } from "./dashboard.js";
 
 // ─── Endpoint ภายใน (เรียกจาก gateway บน Render — ต้องมี INTERNAL_SECRET) ───
@@ -117,7 +118,7 @@ async function handleInternal(request, env, ctx, url) {
   return Response.json({ error: "not found" }, { status: 404 });
 }
 
-// ───────── กระจาย interaction (ใช้ร่วมทั้งเส้นทางตรงจาก Discord และผ่าน gateway) ─────────
+// ───────── กระจาย interaction (ใช้ร่วมกันทั้งเส้นทางตรงจาก Discord และผ่าน gateway) ─────────
 async function routeInteraction(interaction, env, ctx) {
   if (interaction.type === 1) return { type: 1 }; // PING
   if (interaction.type === 3) return handleButtonCore(interaction, env, ctx); // ปุ่มกด
@@ -253,6 +254,14 @@ async function handleCommandCore(interaction, env, ctx) {
         rows.length
           ? `**📋 ที่ประชุมล่าสุดของทีม AI** — ทุกเรื่องสำคัญตัดสินด้วยเสียงข้างมาก (เห็นด้วย ≥ 3 จาก 5 ตำแหน่ง)\n` + rows.map((r) => describeMeetingRow(r)).join("\n")
           : "ยังไม่มีการประชุม — ทีม AI เปิดวาระได้ด้วย call_meeting เมื่อมีเรื่องสำคัญ"
+      );
+    }
+    case "initiatives": {
+      const rows = await recentInitiatives(env, 10).catch(() => []);
+      return visible(
+        rows.length
+          ? `**🗂️ โครงการของบริษัท AI** — บริษัทขับเคลื่อนตัวเอง: เสนอ → อนุมัติ → kick-off → เสร็จ\n` + rows.map((r) => describeInitiativeRow(r)).join("\n")
+          : "ยังไม่มีโครงการ — ทีม AI เสนอได้ด้วย propose_initiative และ CEO จะทบทวนในประชุมวางแผนทุกจันทร์ 09:00"
       );
     }
     case "approve": {

@@ -5,6 +5,7 @@
 //   · ไม่มี framework — HTML สั้นๆ โหลดไว (ยังไม่ทุ่มด้าน dashboard แบบที่ owner บอก)
 //   · ความปลอดภัย: ถ้าตั้ง secret DASH_KEY ต้องเปิดพร้อม ?key=... เท่านั้น (แนะนำให้ตั้ง)
 //   · ไม่แสดงคำตอบเก่าของ AI (เราไม่เก็บแล้ว) — แสดงเฉพาะ "งานอะไร เข้าสถานะอะไร เมื่อไร"
+// v7 (21 ธ.ค. 2026): เพิ่มส่วน "โครงการบริษัทขับเคลื่อนตัวเอง" + การ์ดนับ "โครงการเดินหน้า"
 import { sb, getConfig } from "./db.js";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -23,7 +24,7 @@ const TH_TIME = (iso) => {
 };
 
 const ROLE_TH = { ceo: "CEO", coo: "COO", cto: "CTO", cmo: "CMO", chro: "CHRO", system: "ระบบ" };
-const STATUS_TH = { open: "🟡 กำลังทำ", done: "🟢 เสร็จ", failed: "🔴 ล้มเหลว", pending: "🟠 รออนุมัติ", approved: "🟢 อนุมัติ", vetoed: "⚫ ยกเลิก", running: "⚙️ กำลังลงมือ" };
+const STATUS_TH = { open: "🟡 กำลังทำ", done: "🟢 เสร็จ", failed: "🔴 ล้มเหลว", pending: "🟠 รออนุมัติ", approved: "🟢 อนุมัติ", vetoed: "⚫ ยกเลิก", running: "⚙️ กำลังลงมือ", proposed: "🟡 รอพิจารณา", active: "🟢 เดินหน้า", paused: "⏸️ พัก", dropped: "⚫ ยกเลิก" };
 const st = (s) => STATUS_TH[s] ?? esc(s);
 
 async function table(env, query, cols) {
@@ -47,20 +48,22 @@ function tbl(headers, rows) {
 
 async function dashboardData(env) {
   const cfg = await getConfig(env, true).catch(() => ({}));
-  const [tasks, pending, meetings, auditRows] = await Promise.all([
+  const [tasks, pending, meetings, auditRows, initiatives] = await Promise.all([
     table(env, "agent_tasks?order=id.desc&limit=15&select=id,role,goal,source,status,created_at"),
     table(env, "agent_pending?order=id.desc&limit=10&select=id,role,tool,args,status,created_at"),
     table(env, "agent_meetings?order=id.desc&limit=8&select=id,topic,proposer,status,result,votes_summary,created_at"),
     table(env, "agent_audit?order=id.desc&limit=12&select=id,role,tool,ok,created_at"),
+    table(env, "agent_initiatives?order=updated_at.desc&limit=10&select=id,title,status,owner_role,tasks,updated_at"),
   ]);
   const openTasks = tasks.filter((r) => r.status === "open").length;
   const waitPending = pending.filter((r) => r.status === "pending").length;
   const errAudit = auditRows.filter((r) => r.ok === false).length;
-  return { cfg, tasks, pending, meetings, auditRows, openTasks, waitPending, errAudit };
+  const activeIni = initiatives.filter((r) => r.status === "active").length;
+  return { cfg, tasks, pending, meetings, auditRows, initiatives, openTasks, waitPending, errAudit, activeIni };
 }
 
 function renderHtml(d) {
-  const { cfg, tasks, pending, meetings, auditRows, openTasks, waitPending, errAudit } = d;
+  const { cfg, tasks, pending, meetings, auditRows, initiatives, openTasks, waitPending, errAudit, activeIni } = d;
   const hbs = Object.entries(cfg)
     .filter(([k]) => k.startsWith("hb_last_"))
     .map(([k, v]) => ({ role: k.replace("hb_last_", "").replace(/_hb$|_daily$/, ""), at: v }))
@@ -88,10 +91,18 @@ footer{color:var(--mut);font-size:12px;text-align:center;margin-top:8px}
 <div class="sub">เซิร์ฟเวอร์: ${esc(cfg.guild_id ? "เชื่อมต่อแล้ว" : "ยังไม่ผูก")} · ระบบพร้อม: ${cfg.setup_done ? "ใช่" : esc(cfg.setup_error ?? "กำลังตั้งค่า")} · อัปเดตล่าสุด ${esc(TH_TIME(new Date().toISOString()))} (รีเฟรชอัตโนมัติ 15 วิ)</div>
 <div class="grid">
 ${card("งานค้างตอนนี้", openTasks, "var(--wait)")}
+${card("โครงการเดินหน้า", activeIni, "var(--ok)")}
 ${card("รอ owner อนุมัติ", waitPending, "var(--meet)")}
 ${card("การประชุมล่าสุด", meetings.filter((r) => !r._err).length, "var(--meet)")}
 ${card("ความผิดพลาดล่าสุด", errAudit, errAudit > 0 ? "var(--bad)" : "var(--ok)")}
 </div>
+<section><h2>🗂️ โครงการบริษัทขับเคลื่อนตัวเอง (เสนอ → อนุมัติ → kick-off → เสร็จ)</h2>
+${tbl(["#", "โครงการ", "เจ้าของ", "สถานะ", "งานย่อย", "ขยับล่าสุด"],
+    initiatives.filter((r) => !r._err).map((r) => {
+      const ts = Array.isArray(r.tasks) ? r.tasks : [];
+      const doneN = ts.filter((t) => t?.status === "done").length;
+      return [r.id, esc(String(r.title).slice(0, 60)), esc(ROLE_TH[r.owner_role] ?? r.owner_role), st(r.status), `${doneN}/${ts.length}`, esc(ago(r.updated_at))];
+    }))}</section>
 <section><h2>⏳ รออนุมัติจาก owner (กดปุ่มในช่อง staff)</h2>
 ${tbl(["#", "ตำแหน่ง", "การกระทำ", "สถานะ", "เมื่อ"],
     pending.filter((r) => !r._err).map((r) => [
