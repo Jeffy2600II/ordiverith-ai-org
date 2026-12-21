@@ -1,15 +1,18 @@
-// worker/src/tools.js — เครื่องมือของแต่ละตำแหน่ง (v6, 20 ธ.ค. 2026)
+// worker/src/tools.js — เครื่องมือของแต่ละตำแหน่ง (v7, 21 ธ.ค. 2026)
 // เปลี่ยนแปลงสำคัญ:
+//   · v7 ใหม่: propose_initiative / initiative_list / initiative_update — ระบบโครงการ "บริษัทขับเคลื่อนตัวเอง"
+//     (เสนอ → อนุมัติ active → kick-off งานเข้าคิวอัตโนมัติ → รายงานความคืบหน้า → ปิดพร้อมสรุปผล)
 //   · งานเสี่ยงสูงจาก "สมาชิกร้องขอ" ไม่ใช่ข้อผิดพลาดอีกต่อไป → ระบบส่ง "หน้าต่างยืนยัน" (ปุ่มกด) ให้ owner เสมอ
 //   · notify_owner เป็นภาษาไทย + ห้ามใช้ขออนุมัติงานเสี่ยงสูง (ให้ระบบส่งการ์ดเอง)
 //   · submit_request แก้ลูปตาย (ส่งไปทบทวนแบบทีมที่ใช้เครื่องมือได้จริง)
-//   · ใหม่: call_meeting (เสนอวาระที่ประชุม), broadcast_team (ช่องทางกลางภายใน)
+//   · v6: call_meeting (เสนอวาระที่ประชุม), broadcast_team (ช่องทางกลางภายใน)
 import { dc, sendMessage, dmUser } from "./dc.js";
 import { sb, getConfig, audit } from "./db.js";
 import { remember, recall, memRpc } from "./memory.js";
 import { createPending } from "./approval.js";
 import { describeAction, safeText } from "./outguard.js";
 import { openMeeting } from "./meetings.js";
+import { proposeInitiative, updateInitiative, listInitiatives } from "./initiatives.js";
 
 const ROLES = ["ceo", "coo", "cto", "cmo", "chro"];
 
@@ -504,6 +507,36 @@ const TOOLS = {
         }, "return=minimal").catch(() => {});
       }
       return `ประกาศถึงทีมทั้งหมดแล้ว (4 ตำแหน่ง) — ทุกฝ่ายจะได้รับในรอบถัดไป`;
+    },
+  },
+
+  // ───── โครงการบริษัทขับเคลื่อนตัวเอง (v7 — ทีมสร้างงานเอง ไม่รอให้มีคำถาม) ─────
+  propose_initiative: {
+    risk: "low", roles: ROLES,
+    desc: "เสนอโครงการใหม่ขององค์กร (บริษัทไม่รอให้มีงาน — ใช้เวลาว่างสร้างสิ่งที่คุ้มค่าเอง) — โครงการจะเข้าสถานะ รอพิจารณา แล้ว CEO ทบทวนในรอบวางแผนรายสัปดาห์ (หรือผ่านที่ประชุม) ก่อน kick-off เป็นงานจริง เสนอได้สูงสุด 3 โครงการ/วัน/ตำแหน่ง — เสนอเฉพาะเมื่อมีข้อมูลจริงสนับสนุนว่าคุ้ม",
+    args: { title: "ชื่อโครงการ (ชัดเจน เฉพาะเจาะจง)", objective: "เป้าหมาย: ทำไมต้องทำ คาดหวังผลอะไร (อิงข้อมูลจริง)", plan: "(ถ้ามี) งานย่อย 1 บรรทัดต่อชิ้น รูปแบบ 'ตำแหน่ง: งาน' เช่น 'cmo: ออกแบบประกาศ' ไม่ระบุตำแหน่ง = ของคุณเอง" },
+    async run(env, a, ctx) {
+      const r = await proposeInitiative(env, { title: needArg(a, "title"), objective: needArg(a, "objective"), plan: a.plan ?? "", role: ctx.role });
+      return `เสนอโครงการ #${r.id} เรียบร้อย (มีงานย่อย ${r.tasks} ชิ้น) — แจ้งช่อง staff แล้ว โครงการจะเริ่มเดินเมื่อได้รับอนุมัติเป็น active`;
+    },
+  },
+  initiative_list: {
+    risk: "low", roles: ROLES,
+    desc: "ดูรายการโครงการขององค์กร (สถานะ/เจ้าของ/ความคืบหน้างานย่อย) — ใช้ทุกรอบตรวจเพื่อหางานของคุณที่ค้างอยู่ในโครงการ active แล้วขับเคลื่อนต่อ",
+    args: { status: "(ถ้ามี) proposed|active|paused|done|dropped" },
+    async run(env, a) {
+      return await listInitiatives(env, a.status ?? "");
+    },
+  },
+  initiative_update: {
+    risk: "low", roles: ROLES,
+    desc: "อัปเดตโครงการ: รายงานความคืบหน้า (progress) · ทำเครื่องหมายงานย่อย (task_index+task_status=done|stuck) · เปลี่ยนสถานะ (active = kick-off งานเข้าคิวอัตโนมัติ · done/dropped ต้องมี result สรุปผลเสมอ) — CEO เท่านั้นที่เปลี่ยนสถานะเป็น active ได้ ส่วนรายงาน progress ทำได้ทุกตำแหน่ง",
+    args: { id: "หมายเลขโครงการ", progress: "(ถ้ามี) ความคืบหน้าล่าสุด", task_index: "(ถ้ามี) ลำดับงานย่อย เริ่ม 1", task_status: "done|stuck", status: "(ถ้ามี) proposed|active|paused|done|dropped", result: "(เมื่อปิดโครงการ) สรุปผล: ได้อะไร เรียนรู้อะไร" },
+    async run(env, a, ctx) {
+      if (a.status === "active" && ctx.role !== "ceo") {
+        throw new Error("การอนุมัติโครงการให้เริ่มเดิน (status=active) เป็นอำนาจของ CEO เท่านั้น — ให้รายงานเสนอผ่าน report_to_ceo หรือ call_meeting แทน");
+      }
+      return await updateInitiative(env, { id: needArg(a, "id"), status: a.status, progress: a.progress, task_index: a.task_index, task_status: a.task_status, result: a.result, role: ctx.role });
     },
   },
 
