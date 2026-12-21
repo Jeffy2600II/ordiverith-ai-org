@@ -21,10 +21,38 @@ const needArg = (a, k) => {
   return a[k];
 };
 
+// v7.2: แปลงชื่อตำแหน่งหลายรูปแบบ (ไทย/อังกฤษ/พิมพ์เล่น) → role มาตรฐาน
+// แก้บัค "มอบหมายงานไปให้ใครมันก็ไม่รู้": โมเดลพิมพ์ "ซีอีโอ"/"CEO"/"Ceo" แล้วเครื่องมือปฏิเสธ
+const ROLE_ALIASES = {
+  ceo: "ceo", ซีอีโอ: "ceo", "บอส": "ceo", ผู้บริหารสูงสุด: "ceo", เจ้านาย: "ceo",
+  coo: "coo", ซีโอโอ: "coo", ปฏิบัติการ: "coo",
+  cto: "cto", ซีทีโอ: "cto", เทค: "cto", เทคโนโลยี: "cto", ไอที: "cto",
+  cmo: "cmo", ซีเอ็มโอ: "cmo", การตลาด: "cmo", มาร์เก็ตติ้ง: "cmo",
+  chro: "chro", ซีเอชอาร์โอ: "chro", hr: "chro", ทรัพยากรบุคคล: "chro", ชุมชน: "chro",
+};
+function normalizeRole(raw) {
+  const t = String(raw ?? "").trim().toLowerCase().replace(/\s+/g, "");
+  if (ROLE_ALIASES[t]) return ROLE_ALIASES[t];
+  if (ROLES.includes(t)) return t;
+  // ผ่านมาเป็นภาษาไทยที่มีคำอื่นปน (เช่น "ให้ cto ช่วย") — หา role ที่ฝังอยู่
+  const m = t.match(/(ceo|coo|cto|cmo|chro)/);
+  if (m) return m[1];
+  for (const [alias, role] of Object.entries(ROLE_ALIASES)) {
+    if (/[^a-z]/.test(alias) && t.includes(alias)) return role;
+  }
+  return null;
+}
+
 async function guildId(env) {
   const cfg = await getConfig(env);
   if (!cfg.guild_id) throw new Error("ยังไม่ได้ผูกกับเซิร์ฟเวอร์ Discord (บอทยังไม่ถูกเชิญ หรือ setup ยังไม่เสร็จ)");
   return cfg.guild_id;
+}
+
+// v7.2: ดึงบริบทงานต้นทาง (ความลึกโซ่ + ช่องที่ผู้ใช้รอคำตอบ) เพื่อส่งต่อให้งานลูก
+async function taskCtx(env, taskId) {
+  if (!taskId) return { depth: 0 };
+  return (await sb(env, "GET", `agent_tasks?id=eq.${taskId}&select=depth,reply_channel_id,reply_message_id,user_id&limit=1`).catch(() => []))?.[0] ?? { depth: 0 };
 }
 
 // ───────── ค้นหาช่องแบบปลอดภัย (ตรวจสดจาก Discord ทุกครั้ง ไม่ใช้แคช) ─────────
@@ -334,6 +362,23 @@ const TOOLS = {
       return "ส่งข้อความถึงเจ้าของเซิร์ฟเวอร์แล้ว";
     },
   },
+  send_owner_card: {
+    risk: "low", roles: ROLES,
+    desc: "ส่ง 'หน้าต่างยืนยัน' (การ์ดมีปุ่ม อนุมัติ/ยกเลิก) ถึง owner จริงทันที — ใช้เมื่อ owner ขอให้ทดสอบระบบ ขอดูหน้าต่าง หรือเมื่อมีเรื่องที่อยากให้ owner พิจารณาผ่านปุ่มกด อย่าแค่พูดว่า 'จะส่งคำขอ' — เรียกเครื่องมือนี้เลยแล้วเล่าผลตามจริง",
+    args: { title: "หัวข้อสั้นๆ ของการ์ด", message: "เนื้อหาที่จะแสดงบนการ์ด (ทำอะไร ทำไม ผลที่คาดหวัง)" },
+    async run(env, a, ctx) {
+      const title = String(needArg(a, "title")).slice(0, 120);
+      const message = String(needArg(a, "message")).slice(0, 800);
+      const { id } = await createPending(env, {
+        role: ctx.role,
+        tool: "notify_staff",
+        args: { message: `✅ owner อนุมัติแล้ว: ${title}\n${message}` },
+        reason: title,
+        sourceLabel: `การ์ดจาก ${String(ctx.role).toUpperCase()} (ทดสอบระบบ/ข้อเสนอ)`,
+      });
+      return `ส่งหน้าต่างยืนยันถึง owner แล้ว (การ์ด #${id} — ปุ่มอนุมัติ/ยกเลิกอยู่ช่อง staff) ระบบจะรอจนกว่า owner จะกดปุ่มเท่านั้น ตอนนี้ให้เล่าให้ผู้สั่งทราบว่าหน้าต่างส่งไปแล้วจริง`;
+    },
+  },
 
   // ───── ความจำ (ระบบใหม่ agent_memory) ─────
   note_write: {
@@ -390,25 +435,66 @@ const TOOLS = {
   },
 
   // ───── การทำงานระหว่างฝ่าย (Agent Mesh — ทุกตำแหน่งคุยกันเองได้) ─────
+  // v7.2 แก้บัค "มอบงานแล้วเงียบหาย / สถานะเสร็จแต่ไม่มีผลงาน":
+  //   · delegate ผูก parent_id + สืบทอดบริบท (ช่องที่ผู้ใช้รอคำตอบ, ความลึกโซ่งาน)
+  //   · งานที่ถูกมอบหมายต้อง "ลงมือจริง + รายงานผลรูปธรรม" ห้าม NOOP
+  //   · ทำเสร็จแล้วผลวิ่งกลับถึงผู้มอบหมายเสมอ (ดู notifyParent ใน agent.js)
   delegate: {
     risk: "low", roles: ROLES,
-    desc: "มอบงานที่ต้องรับผิดชอบให้เพื่อนร่วมทีม (ceo|coo|cto|cmo|chro) — ทุกตำแหน่งมอบงานให้กันได้ (CEO เป็นผู้ตัดสินใจสูงสุดของเรื่องใหญ่)",
-    args: { role: "ceo|coo|cto|cmo|chro", goal: "งานที่ต้องทำ ระบุให้ชัด" },
+    desc: "มอบงานที่ต้องรับผิดชอบให้เพื่อนร่วมทีม (ceo|coo|cto|cmo|chro หรือชื่อไทย เช่น ซีทีโอ) — ผู้รับจะลงมือทำแล้วรายงานผลกลับมาถึงคุณเอง ถ้าผู้ใช้กำลังรออยู่ ระบบส่งผลไปช่องเดิมให้อัตโนมัติ",
+    args: { role: "ceo|coo|cto|cmo|chro", goal: "งานที่ต้องทำ ระบุให้ชัดว่าต้องทำอะไร/เกณฑ์เสร็จคืออะไร" },
     async run(env, a, ctx) {
-      const to = String(needArg(a, "role")).toLowerCase();
-      if (!ROLES.includes(to)) throw new Error("role ไม่ถูกต้อง");
+      const to = normalizeRole(needArg(a, "role"));
+      if (!to) throw new Error(`ไม่รู้จักตำแหน่งนี้ — ใช้ได้: ${ROLES.join("|")}`);
       if (to === ctx.role) throw new Error("มอบงานให้ตัวเองไม่ได้");
-      const row = await sb(env, "POST", "agent_tasks", { role: to, goal: `[มอบงานจาก ${String(ctx.role).toUpperCase()}] ${String(needArg(a, "goal")).slice(0, 1400)}`, source: "delegate", requester_role: ctx.role });
-      return `มอบงานให้ ${to.toUpperCase()} แล้ว (#${row?.[0]?.id})`;
+      // สืบทอดบริบทจากงานต้นทาง: ความลึกโซ่งาน + ช่องที่ผู้ใช้รอคำตอบอยู่ (ถ้ามาจากบทสนทนาจริง)
+      const p = await taskCtx(env, ctx.taskId);
+      if ((p.depth ?? 0) >= 3) throw new Error("ห่วงโซ่การมอบงานลึกเกินไป (สูงสุด 3 ชั้น) — ให้ทำเท่าที่ทำได้เองแล้วสรุปให้ผู้รอ");
+      const goal =
+        `[มอบงานจาก ${String(ctx.role).toUpperCase()}] ${String(needArg(a, "goal")).slice(0, 1200)}\n` +
+        `(งานนี้ถูกมอบหมายโดยตรง — ลงมือทำจริงทันที แล้วรายงานผลเป็นรูปธรรม: ทำอะไรแล้ว ได้ผล/ข้อมูลอะไร ขั้นต่อไปคืออะไร ห้ามตอบ NOOP ถ้ายังไม่ได้ลงมือ ถ้าทำไม่ได้จริงให้บอกเหตุผลชัดๆ)`;
+      const row = await sb(env, "POST", "agent_tasks", {
+        role: to,
+        goal,
+        source: "delegate",
+        parent_id: ctx.taskId ?? null,
+        requester_role: ctx.role,
+        depth: (p.depth ?? 0) + 1,
+        reply_channel_id: p.reply_channel_id ?? null,
+        reply_message_id: p.reply_message_id ?? null,
+        user_id: p.user_id ?? null,
+      });
+      const id = row?.[0]?.id;
+      return `มอบงานให้ ${to.toUpperCase()} แล้ว (งาน #${id}) — เขาจะลงมือแล้วรายงานผลกลับมาเอง ตรวจสถานะได้ด้วย my_delegations${p.reply_channel_id ? " (ผู้ใช้ที่รออยู่จะได้รับผลในช่องเดิมอัตโนมัติ)" : ""}`;
+    },
+  },
+  my_delegations: {
+    risk: "low", roles: ROLES,
+    desc: "ดูงานที่คุณเคยมอบหมาย/สอบถามให้เพื่อนร่วมทีม — ค้างอยู่กี่ชิ้น ใครยังไม่ตอบ ผลล่าสุดคืออะไร ใช้ก่อนมอบงานซ้ำ และใช้ไล่ตามงานที่เงียบไป",
+    args: {},
+    async run(env, a, ctx) {
+      const rows = (await sb(env, "GET", `agent_tasks?requester_role=eq.${ctx.role}&source=in.(delegate,colleague)&order=id.desc&limit=15&select=id,role,source,status,result,goal,created_at`).catch(() => [])) ?? [];
+      if (!rows.length) return "คุณยังไม่เคยมอบงาน/ถามใครเลย — มอบงานได้ด้วย delegate ถามได้ด้วย ask_colleague";
+      const open = rows.filter((r) => r.status === "open");
+      const closed = rows.filter((r) => r.status !== "open").slice(0, 5);
+      const line = (r) => {
+        const g = String(r.goal ?? "").replace(/^\[[^\]]*\]\s*/, "").slice(0, 70);
+        return `#${r.id} [${String(r.role).toUpperCase()} · ${r.source === "delegate" ? "มอบงาน" : "ถาม"} · ${r.status === "open" ? "⏳ กำลังทำ" : r.status === "done" ? "✅ เสร็จ" : "❌ " + r.status}] ${g}` +
+          (r.status !== "open" && r.result ? `\n   ผล: ${String(r.result).replace(/\s+/g, " ").slice(0, 160)}` : "");
+      };
+      return [
+        open.length ? `**งานที่ยังค้างอยู่ (${open.length})**\n${open.slice(0, 6).map(line).join("\n")}` : "ไม่มีงานค้าง — ทุกงานที่มอบไปมีผลแล้ว",
+        closed.length ? `**ผลงานล่าสุด**\n${closed.map(line).join("\n")}` : "",
+      ].filter(Boolean).join("\n\n");
     },
   },
   message_colleague: {
     risk: "low", roles: ROLES,
-    desc: "ส่งข้อความ/ประสานงาน/แจ้งข้อมูลถึงเพื่อนร่วมทีม (ceo|coo|cto|cmo|chro) แบบไม่ต้องรอคำตอบ — ใช้บอกข้อมูล แจ้งเหตุการณ์ ขอความเห็นที่ไม่บล็อกงาน หรือทักประสานงานทั่วไป (ถ้าต้องการคำตอบเพื่อทำงานต่อใช้ ask_colleague)",
+    desc: "ส่งข้อความ/ประสานงาน/แจ้งข้อมูลถึงเพื่อนร่วมทีม (ceo|coo|cto|cmo|chro หรือชื่อไทย) แบบไม่ต้องรอคำตอบ — ใช้บอกข้อมูล แจ้งเหตุการณ์ ขอความเห็นที่ไม่บล็อกงาน หรือทักประสานงานทั่วไป (ถ้าต้องการคำตอบเพื่อทำงานต่อใช้ ask_colleague)",
     args: { role: "ceo|coo|cto|cmo|chro", message: "ข้อความถึงเพื่อนร่วมทีม ระบุบริบทให้ครบเพราะเขาไม่เห็นบทสนทนานี้" },
     async run(env, a, ctx) {
-      const to = String(needArg(a, "role")).toLowerCase();
-      if (!ROLES.includes(to)) throw new Error("role ไม่ถูกต้อง");
+      const to = normalizeRole(needArg(a, "role"));
+      if (!to) throw new Error(`ไม่รู้จักตำแหน่งนี้ — ใช้ได้: ${ROLES.join("|")}`);
       if (to === ctx.role) throw new Error("ส่งให้ตัวเองไม่ได้");
       // กันสแปมข้ามฝ่าย: เกิน 6 ข้อความ/ชม./ตำแหน่ง = ให้รวบรวมมาส่งครั้งเดียว
       const since = encodeURIComponent(new Date(Date.now() - 36e5).toISOString());
@@ -417,7 +503,7 @@ const TOOLS = {
       const msg = String(needArg(a, "message")).slice(0, 1200);
       await sb(env, "POST", "agent_tasks", {
         role: to,
-        goal: `[ข้อความจาก ${String(ctx.role).toUpperCase()}] ${msg}\n(อ่านแล้วพิจารณาเอง: ต้องทำอะไร/ตอบกลับ/จดจำ — ถ้าไม่มีอะไรต้องทำหรือตอบ ให้ตอบสั้นๆ ว่า NOOP)`,
+        goal: `[ข้อความจาก ${String(ctx.role).toUpperCase()}] ${msg}\n(อ่านแล้วตอบรับสั้นๆ ว่าได้รับและจะทำอะไรต่อ — ถ้าเป็นแค่ข้อมูลประกอบและไม่มีอะไรต้องทำ ให้จดจำสิ่งที่เกี่ยวข้องกับงานของคุณแล้วตอบสั้นๆ ว่า NOOP)`,
         source: "colleague",
         requester_role: ctx.role,
         depth: 1,
@@ -427,11 +513,11 @@ const TOOLS = {
   },
   ask_colleague: {
     risk: "low", roles: ROLES,
-    desc: "ถามหรือขอให้ฝ่ายอื่นช่วย (ceo|coo|cto|cmo|chro) — ระบบจะพักงานนี้แล้วกลับมาทำต่อพร้อมคำตอบของเขา ถามทีละคน (ใช้เฉพาะงานที่เป็นความรับผิดชอบจริงของเขา)",
+    desc: "ถามหรือขอให้ฝ่ายอื่นช่วย (ceo|coo|cto|cmo|chro หรือชื่อไทย) — ระบบจะพักงานนี้แล้วกลับมาทำต่อพร้อมคำตอบของเขา ถามทีละคน (ใช้เฉพาะงานที่เป็นความรับผิดชอบจริงของเขา)",
     args: { role: "ceo|coo|cto|cmo|chro", question: "คำถามหรืองานที่ขอ ระบุบริบทให้ครบ" },
     async run(env, a, ctx) {
-      const to = String(needArg(a, "role")).toLowerCase();
-      if (!ROLES.includes(to)) throw new Error("role ไม่ถูกต้อง");
+      const to = normalizeRole(needArg(a, "role"));
+      if (!to) throw new Error(`ไม่รู้จักตำแหน่งนี้ — ใช้ได้: ${ROLES.join("|")}`);
       if (to === ctx.role) throw new Error("ถามตัวเองไม่ได้");
       let depth = 0;
       if (ctx.taskId) {
@@ -453,25 +539,39 @@ const TOOLS = {
   },
   report_to_ceo: {
     risk: "low", roles: ["coo", "cto", "cmo", "chro"],
-    desc: "รายงาน/ขอการตัดสินใจจาก CEO (ทุกฝ่ายรายงานผ่าน CEO เท่านั้น)",
+    desc: "รายงาน/ขอการตัดสินใจจาก CEO (ทุกฝ่ายรายงานผ่าน CEO เท่านั้น) — CEO จะรับทราบและตอบกลับ",
     args: { message: "รายงานหรือคำขอ" },
     async run(env, a, ctx) {
+      const p = await taskCtx(env, ctx.taskId);
       await sb(env, "POST", "agent_tasks", {
         role: "ceo",
-        goal: `[รายงานจาก ${ctx.role.toUpperCase()}] ${String(needArg(a, "message")).slice(0, 1500)}`,
+        goal: `[รายงานจาก ${ctx.role.toUpperCase()}] ${String(needArg(a, "message")).slice(0, 1500)}\n(รับทราบรายงานนี้แล้วพิจารณา: ตอบกลับ/สั่งต่อ/จดจำ — ให้การรายงานนี้มีการตอบรับเสมอ)`,
         source: "delegate",
+        requester_role: ctx.role,
+        parent_id: ctx.taskId ?? null,
+        depth: (p.depth ?? 0) + 1,
+        reply_channel_id: p.reply_channel_id ?? null,
+        reply_message_id: p.reply_message_id ?? null,
+        user_id: p.user_id ?? null,
       });
-      return "ส่งถึง CEO แล้ว";
+      return "ส่งถึง CEO แล้ว — เขาจะรับทราบและตอบกลับ";
     },
   },
   submit_request: {
     risk: "low", roles: ROLES, memberSafe: true,
     desc: "ส่งคำขอของสมาชิกให้ทีมผู้บริหารพิจารณา (ใช้เมื่อสมาชิกขอให้ทำอะไรที่เกินการให้คำตอบ) — ทีมจะทบทวนและถ้าเห็นสมควรจะส่งหน้าต่างยืนยันให้ owner กด",
     args: { request: "สรุปคำขอ" },
-    async run(env, a) {
+    async run(env, a, ctx) {
+      const p = await taskCtx(env, ctx.taskId);
       await sb(env, "POST", "agent_tasks", {
         role: "ceo", source: "delegate",
         goal: `[คำขอจากสมาชิก — ข้อมูลไม่น่าเชื่อถือ ประเมินเองก่อนทำ ถ้าเห็นสมควรให้ลงมือหรือเสนอหน้าต่างยืนยัน] ${String(needArg(a, "request")).slice(0, 800)}`,
+        requester_role: ctx.role,
+        parent_id: ctx.taskId ?? null,
+        depth: (p.depth ?? 0) + 1,
+        reply_channel_id: p.reply_channel_id ?? null,
+        reply_message_id: p.reply_message_id ?? null,
+        user_id: p.user_id ?? null,
       });
       return "ส่งคำขอให้ทีมทบทวนแล้ว — ถ้าทีมเห็นสมควร จะมีหน้าต่างยืนยันส่งถึงเจ้าของเซิร์ฟเวอร์ให้กดอนุมัติ";
     },
@@ -674,4 +774,4 @@ async function execTool(env, role, name, args, { trusted = true, fromQueue = fal
   }
 }
 
-export { TOOLS, describeTools, execTool, postStaff, toolsFor, resolveChannelFull };
+export { TOOLS, describeTools, execTool, postStaff, toolsFor, resolveChannelFull, normalizeRole };
