@@ -24,12 +24,15 @@ const TOOL_TH = {
   cf_write: "แก้ไขระบบ Cloudflare",
   cf_get: "อ่านข้อมูล Cloudflare",
   db_select: "อ่านฐานข้อมูล",
+  notify_staff: "โพสต์ข้อความช่อง staff",
+  send_owner_card: "ส่งหน้าต่างยืนยันถึง owner",
 };
 const ARG_TH = {
   channel: "ช่อง", reason: "เหตุผล", user_id: "รหัสสมาชิก", role_id: "รหัส role",
   name: "ชื่อ", minutes: "จำนวนนาที", method: "วิธี", path: "เส้นทาง", content: "เนื้อหา",
   goal: "งาน", question: "คำถาม", message: "ข้อความ", description: "รายละเอียด",
   start_time: "เวลาเริ่ม", end_time: "เวลาจบ", location: "สถานที่", body: "เนื้อหา", type: "ประเภท",
+  title: "หัวข้อ", request: "คำขอ",
 };
 
 // อธิบายการกระทำแบบคนอ่าน: "ลบช่อง — ช่อง: referral-challenge · เหตุผล: สมาชิกขอให้ลบ"
