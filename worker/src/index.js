@@ -71,14 +71,17 @@ async function handleInternal(request, env, ctx, url) {
       source: isOwner ? "owner" : "member",
       user_id: body.user_id ? String(body.user_id) : null,
       history: [...ctxMsgs, { role: "user", content: goalText }],
+      // v7.2: แนบช่องตอบกลับตั้งแต่สร้างงานเสมอ (เดิมแนบเฉพาะงานที่ค้าง)
+      //   เพื่อให้งานที่ถูกมอบต่อ (delegate/report_to_ceo) ส่งผลไปช่องที่ผู้ใช้รออยู่ได้
+      reply_channel_id: body.channel_id ? String(body.channel_id) : null,
+      reply_message_id: body.message_id ? String(body.message_id) : null,
     }).catch((err) => (console.error("create task failed:", err.message), null));
     const taskId = created?.[0]?.id;
     if (!taskId) return Response.json({ error: "supabase บันทึกไม่สำเร็จ" }, { status: 502 });
 
-    const result = (await processTask(env, taskId, { budgetMs: 25e3 })) ?? { done: false };
-    if (!result.done && body.channel_id) {
-      await sb(env, "PATCH", `agent_tasks?id=eq.${taskId}`, { reply_channel_id: String(body.channel_id), reply_message_id: body.message_id ? String(body.message_id) : null }, "return=minimal").catch(() => {});
-    }
+    // v7.2: suppressChannelReply — เสร็จแบบ synchronous แล้ว gateway เป็นคนส่งคำตอบเอง
+    //   (กันส่งซ้ำสองรอบ) ส่วนงานที่พักไว้รอคำตอบเพื่อนร่วมทีม รอบถัดไป cron จะส่งเองปกติ
+    const result = (await processTask(env, taskId, { budgetMs: 25e3, suppressChannelReply: true })) ?? { done: false };
     return Response.json({
       ok: true,
       task_id: taskId,
@@ -201,6 +204,8 @@ async function handleCommandCore(interaction, env, ctx) {
         user_id: String(userId),
         interaction_token: interaction.token,
         interaction_expires: new Date(Date.now() + 14 * 6e4).toISOString(),
+        // v7.2: แนบช่องที่ใช้คำสั่ง — ให้งานที่ถูกมอบต่อส่งผลมาช่องเดิมได้
+        reply_channel_id: interaction.channel_id ? String(interaction.channel_id) : null,
       }).catch((err) => (console.error("create task failed:", err.message), null));
       const taskId = created?.[0]?.id;
       if (!taskId) return ephemeral("บันทึกงานไม่สำเร็จ (Supabase) ลองใหม่อีกครั้ง");
