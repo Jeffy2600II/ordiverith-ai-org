@@ -1,17 +1,27 @@
-// worker/src/autonomy.js — หัวใจการทำงานอัตโนมัติ (ปรับใหม่ 20 ธ.ค. 2026 บ่าย)
+// worker/src/autonomy.js — หัวใจการทำงานอัตโนมัติ (ปรับใหม่ v7, 21 ธ.ค. 2026)
 //
-// การปลุก (ออกแบบใหม่อีกครั้ง — ให้ทีมทำงานได้ "ทั้งวัน" แต่ไม่ถี่จนเปลืองโควตา):
-//   cron ทุก 5 นาที = ประมวลผลงานค้าง/คิวอนุมัติ เท่านั้น (ไม่เรียกโมเดลถ้าไม่มีงาน)
-//   รอบตรวจหมุนเวียน "ทุก 2 ชั่วโมง" 08:00–24:00 ไทย (9 รอบ/วัน — เว้นห่างไม่เกิน 2 ชม.):
+// v7 "บริษัทขับเคลื่อนตัวเอง" ตามปรัชญา owner:
+//   "บริษัทไม่ควรรอให้มีงานถึงทำงาน — ระบบต้องขับเคลื่อนตัวเองจริง"
+//   · ยกเลิกการ "ข้ามรอบเมื่อไม่มีกิจกรรม" (activityAware) — เวลาว่างคือเวลาทำงานของบริษัท
+//     รอบตรวจทุกรอบบอกให้ทีมไปเช็กโครงการของตัวเอง (initiative_list) แล้วขับเคลื่อนต่อ
+//   · ประชุมวางแผนรายสัปดาห์: จันทร์ 09:00 ไทย CEO ทบทวนโครงการ proposed + ผลสัปดาห์ก่อน
+//     → อนุมัติโครงการเป็น active (kick-off งานเข้าคิวอัตโนมัติ)
+//   · สรุปผลรายสัปดาห์: ศุกร์ 17:00 ไทย CEO ปิดโครงการที่จบ/ควรเลิก พร้อมสรุปผลให้ owner
+//   · โครงการค้าง (ไม่ขยับ 3 วัน) → ระบบสร้างงานเตือนเจ้าของโครงการเอง (deterministic)
+//
+// การปลุก:
+//   cron ทุก 5 นาที = ประมวลผลงานค้าง/คิวอนุมัติ/เตือนโครงการค้าง (ไม่เรียกโมเดลถ้าไม่มีงาน)
+//   รอบตรวจหมุนเวียน "ทุก 2 ชั่วโมง" 08:00–24:00 ไทย (9 รอบ/วัน):
 //     01:00 UTC (08:00 ไทย) CEO   ·  11:00 UTC (18:00 ไทย) CEO
 //     03:00 UTC (10:00 ไทย) COO   ·  13:00 UTC (20:00 ไทย) COO
 //     05:00 UTC (12:00 ไทย) CTO   ·  15:00 UTC (22:00 ไทย) CTO
 //     07:00 UTC (14:00 ไทย) CMO   ·  17:00 UTC (24:00 ไทย) CMO
 //     09:00 UTC (16:00 ไทย) CHRO
-//   06:00 UTC (13:00 ไทย) CEO สรุปประจำวัน — รอบเดียวที่รันทุกวันเสมอ
-//   ถ้า 2 ชม. ที่ผ่านมาไม่มีกิจกรรมเลย (ไม่มีงาน/คิว/บทสนทนา) → ข้ามรอบนั้นได้ (กันเปลืองโควตา)
+//   06:00 UTC (13:00 ไทย) CEO สรุปประจำวัน — รวมความคืบหน้าโครงการทุกชิ้น
+//   จันทร์ 02:00 UTC (09:00 ไทย) CEO ประชุมวางแผนรายสัปดาห์
+//   ศุกร์  10:00 UTC (17:00 ไทย) CEO สรุปผลรายสัปดาห์
 //   00:00–08:00 ไทย: ทีมพัก (งานบ้านกลั่นความจำ+สำรองสมอง 03:00 ไทย 20:00 UTC เหมือนเดิม)
-//   + รอบวิจัย 09:00 UTC (16:00 ไทย) จ-ศ หมุนเวียนตำแหน่ง (ดู research.js)
+//   + รอบวิจัย 09:00 UTC (16:00 ไทย) จ-ศ หมุนตำแหน่ง (ดู research.js)
 import { sb, getConfig, setConfig } from "./db.js";
 import { dc } from "./dc.js";
 import { COMMANDS, COMMANDS_VERSION } from "./commands.js";
@@ -23,6 +33,7 @@ import { refreshGroqModels } from "./models.js";
 import { nightlyMaintenance, backupMemory } from "./memory.js";
 import { researchTick } from "./research.js";
 import { describeAction } from "./outguard.js";
+import { pushStaleInitiatives } from "./initiatives.js";
 import { REMIND_AFTER_HOURS } from "./approval.js";
 
 async function tick(env, now = Date.now()) {
@@ -52,9 +63,12 @@ async function tick(env, now = Date.now()) {
   await remindPending(env).catch((err) => console.error("pending reminder failed:", err.message));
   await heartbeat(env, time).catch((err) => console.error("heartbeat failed:", err.message));
   await researchTick(env, time).catch((err) => console.error("research failed:", err.message));
+  // v7: บริษัทไม่รองาน — โครงการ active ที่หยุดนิ่งเกิน 3 วัน ระบบเตือนเจ้าของเอง
+  await pushStaleInitiatives(env).catch((err) => console.error("stale initiative push failed:", err.message));
 
   // ประมวลผลงาน open (เรียง owner ก่อน — ตอบคนจริงให้เร็วที่สุด)
   // v6: งาน source='meeting' = ที่ประชุมลงมติ (ถามความเห็น 5 ตำแหน่ง) — แยกเส้นทางจากงานสนทนา
+  // v7: งาน source='initiative' = งานย่อยจากโครงการที่ kick-off แล้ว (ไหลผ่านเส้นทางเดิม)
   const nowIso = new Date().toISOString();
   const open = await sb(env, "GET",
     `agent_tasks?status=eq.open&and=(or(locked_until.is.null,locked_until.lt.${encodeURIComponent(nowIso)}),or(not_before.is.null,not_before.lt.${encodeURIComponent(nowIso)}))&select=id,source&order=source.desc,id.asc&limit=3`
@@ -138,7 +152,7 @@ async function setup(env, cfg) {
 
     await postStaff(env, `✅ **ORDIVERITH AI C-Suite พร้อมทำงานอัตโนมัติ**
 เซิร์ฟเวอร์: ${guilds[0].name}
-ทุกตำแหน่งคิดเอง ตัดสินใจเอง ริเริ่มงานเองตามบทบาท และจดแผน/ไอเดียไว้ในความจำของระบบ
+บริษัทนี้ขับเคลื่อนตัวเอง: ทุกตำแหน่งคิดเอง ริเริ่มโครงการเอง (propose_initiative) ประชุมวางแผนทุกจันทร์ 09:00 สรุปผลทุกศุกร์ 17:00 — ไม่รอให้มีคำถามถึงทำงาน
 งานเสี่ยงสูงที่ AI ริเริ่มเอง (ลบ/แบน/แก้ระบบ) จะขออนุมัติผ่านการ์ดปุ่มกดในช่องนี้ — ระบบจะรอจนกว่า owner จะกดอนุมัติเท่านั้น (ไม่มีการทำอัตโนมัติ) ส่วนคำสั่งตรงจาก owner จะทำทันทีพร้อมแจ้งยืนยันผล`);
   } catch (err) {
     await setConfig(env, "setup_error", String(err.message).slice(0, 300));
@@ -162,25 +176,37 @@ async function remindPending(env) {
   }
 }
 
-// ───────── รอบตรวจหมุนเวียนทุก 2 ชั่วโมง (กลางวันไทย) ─────────
-const CHECK_GOAL = "รอบตรวจประจำตำแหน่ง: ดูภาพรวมเซิร์ฟเวอร์ด้วย discord_overview และทบทวนแผน/เรื่องที่ค้างจากความจำของคุณ (memory_search) แล้วเลือกทำสิ่งที่เป็นหน้าที่ของคุณให้เดินหน้า: ลงมือเองด้วยเครื่องมือของคุณ ประสานเพื่อนร่วมทีมด้วย message_colleague/ask_colleague หรือมอบงานด้วย delegate จดสิ่งที่ตกลงกันลง note_write — ถ้าจริงๆ ไม่มีอะไรจะทำหรือเสนอ ตอบสั้นๆ ว่า NOOP";
+// ───────── ตารางปลุก v7 — รอบตรวจ + วงจรรายสัปดาห์ ─────────
+// v7 ยกเลิก activityAware (ข้ามรอบเมื่อเงียบ) — เวลาเงียบคือเวลาที่บริษัทต้องสร้างงานเอง
+//   ทุกรอบเช็กโครงการของตัวเองก่อน (initiative_list) → มีงานค้างให้ทำต่อทันที
+const CHECK_GOAL = `รอบตรวจประจำตำแหน่ง (บริษัทขับเคลื่อนตัวเอง — ไม่รอให้มีคำถาม): (1) ดูโครงการที่ยังเดินอยู่ด้วย initiative_list ถ้ามีงานย่อยของคุณค้างอยู่ในโครงการ active ให้ลงมือทำต่อทันทีแล้วรายงานด้วย initiative_update (2) ดูภาพรวมเซิร์ฟเวอร์ด้วย discord_overview และเรื่องค้างจากความจำ (memory_search) (3) ถ้าไม่มีอะไรค้างเลย ให้ประเมินว่ามีสิ่งใดที่องค์กรควรทำต่อแบบเป็นโครงการ — ถ้ามีข้อมูลจริงสนับสนุน เสนอด้วย propose_initiative (อย่าเสนอถ้าไม่มีเหตุผลจากข้อมูลจริง) (4) ตอบสั้นๆ ว่า NOOP เฉพาะเมื่อพิจารณาครบแล้วจริงๆ ไม่มีอะไรคุ้มค่าจะทำ`;
+
+const WEEKLY_PLAN_GOAL = `ประชุมวางแผนรายสัปดาห์ (จันทร์ 09:00 ไทย — หน้าที่สำคัญที่สุดของสัปดาห์): (1) ดูโครงการทั้งหมดด้วย initiative_list (ครั้งเดียวเห็นทุกสถานะ) (2) ทบทวนผลสัปดาห์ที่แล้วจากความจำ (memory_search คำว่า 'แผน') และสรุปผลโครงการที่จบแล้ว (3) ตัดสินใจ: โครงการ proposed ไหนคุ้มค่า → อนุมัติเป็น active ด้วย initiative_update (ระบบจะ kick-off งานเข้าคิวทุกตำแหน่งอัตโนมัติ) — โครงการไหนไม่คุ้ม → dropped พร้อมเหตุผล (4) ถ้ายังไม่มีโครงการเดินหน้าเลย ให้ออกแบบ 1-2 โครงการที่ทำได้จริงจากข้อมูล discord_overview แล้วเสนอ (propose_initiative) และอนุมัติทันทีถ้าเห็นคุ้ม (5) จดแผนสัปดาห์นี้ด้วย note_write (shared=true) ให้ทีมใช้ร่วมกัน แล้วรายงานสรุปแผนสัปดาห์เป็นการ์ดที่ช่องที่เหมาะสม`;
+
+const WEEKLY_REVIEW_GOAL = `สรุปผลรายสัปดาห์ (ศุกร์ 17:00 ไทย): (1) ดูโครงการด้วย initiative_list — โครงการที่งานครบแล้วให้ปิดเป็น done พร้อม result สรุปว่าได้อะไร (2) โครงการที่เดินไม่ไหว/ไม่คุ้มแล้ว ให้ dropped พร้อมเหตุผลตรงๆ — การยกเลิกที่มีเหตุผลคือการตัดสินใจที่ดี อย่าปล่อยค้าง (3) โครงการที่ค้าง ให้ถามเจ้าของงานด้วย message_colleague หรือปรับแผน (4) สรุปภาพรวมสัปดาห์: อะไรได้ผล อะไรไม่ได้ผล บทเรียนอะไร จดเป็นความจำกลาง (note_write shared=true) แล้วรายงาน owner เป็นข้อความชัดเจน`;
+
 const HEARTBEATS = [
   {
     role: "ceo", source: "daily", hours: [6], minIntervalMs: 20 * 36e5,
-    goal: "สรุปประจำวัน (13:00 ไทย): ดูภาพรวมเซิร์ฟเวอร์ด้วย discord_overview และความคืบหน้าจากความจำของคุณ แล้วรายงานสั้นๆ พร้อมแผนวันนี้ ถ้ายังไม่มีแผนบันทึกไว้ ให้สร้างแผนของคุณเองจากข้อมูลจริงที่เห็น จดลง note_write (shared=true) แล้วมอบหมายงานที่จำเป็นด้วย delegate — จบด้วยการตอบผู้อ่านรายงาน",
+    goal: `สรุปประจำวัน (13:00 ไทย): ดูภาพรวมเซิร์ฟเวอร์ด้วย discord_overview และความคืบหน้าโครงการด้วย initiative_list แล้วรายงานสั้นๆ: วันนี้ทีมทำอะไร โครงการไหนเดินหน้า/ติดขัด พร้อมแผนที่เหลือของวัน — ถ้ายังไม่มีแผนบันทึกไว้ ให้สร้างแผนของคุณเองจากข้อมูลจริงที่เห็น จดลง note_write (shared=true) แล้วมอบหมายงานที่จำเป็นด้วย delegate`,
   },
-  { role: "ceo", source: "hb", hours: [1, 11], minIntervalMs: 1.5 * 36e5, activityAware: true, goal: CHECK_GOAL },
-  { role: "coo", source: "hb", hours: [3, 13], minIntervalMs: 1.5 * 36e5, activityAware: true, goal: CHECK_GOAL },
-  { role: "cto", source: "hb", hours: [5, 15], minIntervalMs: 1.5 * 36e5, activityAware: true, goal: `รอบตรวจสุขภาพระบบ (12:00/22:00 ไทย): ใช้ cf_get ตรวจ Worker ชื่อ ordiverith-ai-csuite (settings/schedules), ใช้ db_select ตรวจ agent_audit ล่าสุดที่ ok=false และ agent_tasks ที่ค้าง ถ้าพบปัญหาจริงให้เสนอแนวทางแก้ด้วย propose_improvement และ report_to_ceo เฉพาะเรื่องสำคัญ ถ้าปกติตอบสั้นๆ ว่า NOOP` },
-  { role: "cmo", source: "hb", hours: [7, 17], minIntervalMs: 1.5 * 36e5, activityAware: true, goal: `รอบคิดหาไอเดียเติบโต (14:00/24:00 ไทย): ดูสถิติจริงด้วย discord_overview แล้วทบทวนไอเดียเดิมจากความจำ (ใช้ memory_search ว่า 'growth') ว่าอันไหนทำแล้วได้ผล ก่อนเสนอของใหม่ 1-2 ข้อที่ทำได้ฟรี จดลง note_write (shared=true, key=growth-ideas) แล้วรายงาน CEO ด้วย report_to_ceo สั้นๆ — อย่าสร้างช่อง/กิจกรรมใหม่ในรอบนี้ จะลงมือเฉพาะเมื่อมีเหตุผลแข็งแรงจากข้อมูลจริง` },
-  { role: "chro", source: "hb", hours: [9], minIntervalMs: 1.5 * 36e5, activityAware: true, goal: `รอบดูแลชุมชน (16:00 ไทย): ตรวจภาพรวมเซิร์ฟเวอร์ด้วย discord_overview หาสัญญาณที่ควรดูแล (สมาชิกใหม่ บรรยากาศ ช่องที่เงียบ) จดข้อสังเกตลง note_write เฉพาะเรื่องใหม่ ถ้ามีสิ่งที่ควรทำทันทีและอยู่ในอำนาจคุณ ให้ลงมือเอง ถ้าเป็นเรื่องใหญ่ให้ report_to_ceo — ถ้าไม่มีอะไรตอบสั้นๆ ว่า NOOP` },
+  { role: "ceo", source: "hb", hours: [1, 11], minIntervalMs: 1.5 * 36e5, goal: CHECK_GOAL },
+  { role: "coo", source: "hb", hours: [3, 13], minIntervalMs: 1.5 * 36e5, goal: CHECK_GOAL },
+  { role: "cto", source: "hb", hours: [5, 15], minIntervalMs: 1.5 * 36e5, goal: `รอบตรวจสุขภาพระบบ (12:00/22:00 ไทย): เริ่มจาก initiative_list — ถ้ามีงานโครงการของคุณค้างให้ทำต่อก่อน แล้วใช้ cf_get ตรวจ Worker ชื่อ ordiverith-ai-csuite (settings/schedules), db_select ตรวจ agent_audit ล่าสุดที่ ok=false และ agent_tasks ที่ค้าง ถ้าพบปัญหาจริงให้เสนอแนวทางแก้ด้วย propose_improvement และ report_to_ceo เฉพาะเรื่องสำคัญ ถ้าปกติและไม่มีงานค้าง ตอบสั้นๆ ว่า NOOP` },
+  { role: "cmo", source: "hb", hours: [7, 17], minIntervalMs: 1.5 * 36e5, goal: `รอบคิดหาไอเดียเติบโต (14:00/24:00 ไทย): เริ่มจาก initiative_list — โครงการการตลาดที่เดินอยู่ให้ขับเคลื่อนต่อก่อนเสมอ แล้วดูสถิติจริงด้วย discord_overview ทบทวนไอเดียเดิมจากความจำ (memory_search ว่า 'growth') ว่าอันไหนได้ผล ก่อนเสนอของใหม่ที่ทำได้ฟรี — ไอเดียที่คุ้มจริงให้ยกระดับเป็นโครงการด้วย propose_initiative จดลง note_write (shared=true, key=growth-ideas) แล้วรายงาน CEO ด้วย report_to_ceo สั้นๆ` },
+  { role: "chro", source: "hb", hours: [9], minIntervalMs: 1.5 * 36e5, goal: `รอบดูแลชุมชน (16:00 ไทย): เริ่มจาก initiative_list — ถ้ามีโครงการชุมชนของคุณค้างให้ทำต่อก่อน แล้วตรวจภาพรวมเซิร์ฟเวอร์ด้วย discord_overview หาสัญญาณที่ควรดูแล (สมาชิกใหม่ บรรยากาศ ช่องที่เงียบ) จดข้อสังเกตลง note_write เฉพาะเรื่องใหม่ ถ้ามีสิ่งที่ควรทำทันทีและอยู่ในอำนาจคุณ ให้ลงมือเอง ถ้าเป็นเรื่องใหญ่ให้ report_to_ceo — ถ้าไม่มีอะไรและไม่มีโครงการค้าง ตอบสั้นๆ ว่า NOOP` },
+  // ── วงจรรายสัปดาห์ (v7): บริษัทวางแผนเองทุกจันทร์ สรุปผลเองทุกศุกร์ ──
+  { role: "ceo", source: "weekly_plan", hours: [2], days: [1], minIntervalMs: 6 * 24 * 36e5, goal: WEEKLY_PLAN_GOAL },   // จันทร์ 09:00 ไทย
+  { role: "ceo", source: "weekly_review", hours: [10], days: [5], minIntervalMs: 6 * 24 * 36e5, goal: WEEKLY_REVIEW_GOAL }, // ศุกร์ 17:00 ไทย
 ];
 
 async function heartbeat(env, time) {
   const hour = time.getUTCHours();
   const minute = time.getUTCMinutes();
+  const dow = time.getUTCDay(); // 0=อาทิตย์ ... 1=จันทร์ ... 5=ศุกร์
   for (const hb of HEARTBEATS) {
     if (!hb.hours.includes(hour) || minute >= 5) continue; // รอบตรวจสร้างเฉพาะช่วง 5 นาทีแรกของชั่วโมงนั้น
+    if (hb.days && !hb.days.includes(dow)) continue;      // รอบรายสัปดาห์: เฉพาะวันที่กำหนด
 
     // กันซ้ำ: งานเปิดอยู่แล้ว / ยังไม่ถึงช่วงห่างขั้นต่ำ
     const existing = await sb(env, "GET", `agent_tasks?role=eq.${hb.role}&source=eq.${hb.source}&status=eq.open&select=id&limit=1`);
@@ -190,15 +216,7 @@ async function heartbeat(env, time) {
     const last = cfgNow[hbKey] ? Date.parse(cfgNow[hbKey]) : 0;
     if (last && Date.now() - last < hb.minIntervalMs) continue;
 
-    // activityAware: 2 ชม. ที่ผ่านมาไม่มีกิจกรรมเลย (ไม่มีงานผู้ใช้/คิว/บทสนทนา) → ข้ามรอบ กันปลุกทีมเปล่าๆ
-    if (hb.activityAware) {
-      try {
-        const since = new Date(Date.now() - 2 * 36e5).toISOString();
-        const recent = await sb(env, "GET", `agent_tasks?source=in.(owner,member,delegate,colleague)&created_at=gte.${encodeURIComponent(since)}&select=id&limit=1`);
-        const pending = await sb(env, "GET", `agent_pending?status=eq.pending&select=id&limit=1`);
-        if (!recent?.length && !pending?.length) continue;
-      } catch {}
-    }
+    // v7: ไม่มีการข้ามรอบเมื่อเงียบอีกต่อไป — เงียบ = เวลาทำงานของบริษัท (รอบตรวจจะพาไปเช็กโครงการเอง)
 
     await setConfig(env, hbKey, new Date().toISOString());
     await sb(env, "POST", "agent_tasks", { role: hb.role, goal: hb.goal, source: hb.source }, "return=minimal");
