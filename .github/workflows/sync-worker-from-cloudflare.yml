@@ -1,0 +1,120 @@
+name: sync-worker-from-cloudflare
+# v8: ทำให้ worker/src ใน repo = ซอร์สที่รันจริงบน Cloudflare เสมอ
+#   Worker deploy ผ่าน CF API โดยตรง — รัน workflow นี้ (Actions tab → Run workflow)
+#   เพื่อดึงซอร์สจริงกลับมาใส่ repo และซ่อม deploy-worker.yml ด้วย
+#   (branch filter เดิมพิมพ์พลาดเป็น "ain]" ทำให้ auto-deploy ไม่เคยทำงาน)
+#   ต้องมี secrets: CLOUDFLARE_API_TOKEN (+ CLOUDFLARE_ACCOUNT_ID สำหรับ deploy-worker)
+#   ตั้งที่ Settings → Secrets and variables → Actions
+#
+# ▶▶ วิธีติดตั้ง (ครั้งเดียว): ใน GitHub ของ repo ordiverith-ai-org
+#    ไปที่ .github/workflows/ → Add file → Create new file
+#    ตั้งชื่อ sync-worker-from-cloudflare.yml แล้ววางไฟล์นี้ทั้งหมด → Commit
+#    (ผมสร้างให้อัตโนมัติไม่ได้เพราะ GitHub App ที่ใช้อยู่ไม่มีสิทธิ์เขียนไฟล์ workflow)
+on:
+  workflow_dispatch:
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sync worker/src from live + fix deploy-worker.yml
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -e
+          python3 - <<'PY'
+          import os, re, sys, urllib.request
+          ACC = "038be95024c057264043cade6d814825"
+          NAME = "ordiverith-ai-csuite"
+          tok = os.environ.get("CF_API_TOKEN", "")
+          assert tok, "missing secret CLOUDFLARE_API_TOKEN"
+          raw = ""
+          last = None
+          for path in ("/content/v2", "/content"):
+              if raw:
+                  break
+              for acc in ("application/javascript", "application/json"):
+                  try:
+                      req = urllib.request.Request(
+                          f"https://api.cloudflare.com/client/v4/accounts/{ACC}/workers/scripts/{NAME}{path}",
+                          headers={"Authorization": f"Bearer {tok}", "Accept": acc})
+                      body = urllib.request.urlopen(req, timeout=60).read().decode("utf-8")
+                  except Exception as e:
+                      last = e
+                      continue
+                  if body.startswith("--"):
+                      raw = body
+                      break
+          assert raw, f"cannot download worker bundle (tried /content and /content/v2): {last}"
+          boundary = raw.split("\r\n", 1)[0]
+          assert boundary.startswith("--"), "unexpected bundle format"
+          mods = {}
+          for ch in raw.split(boundary):
+              if not ch.strip() or ch.startswith("--"):
+                  continue
+              m = re.search(r'Content-Disposition: form-data; name="([^"]+)"', ch)
+              if not m:
+                  continue
+              i = ch.find("\r\n\r\n")
+              if i < 0:
+                  continue
+              content = ch[i + 4:]
+              if content.endswith("\r\n"):
+                  content = content[:-2]
+              mods[m.group(1)] = content
+          want = {n for n in mods if n.endswith(".js")}
+          assert "index.js" in want, "index.js missing from bundle: %s" % sorted(mods)
+          base = "worker/src"
+          have = {f for f in os.listdir(base) if f.endswith(".js")}
+          changed = []
+          for name in sorted(want):
+              p = os.path.join(base, name)
+              old = open(p, encoding="utf-8").read() if os.path.exists(p) else None
+              if old != mods[name]:
+                  with open(p, "w", encoding="utf-8", newline="\n") as f:
+                      f.write(mods[name])
+                  changed.append(("M" if old is not None else "A", name))
+          for name in sorted(have - want):
+              os.remove(os.path.join(base, name))
+              changed.append(("D", name))
+          # ซ่อม deploy-worker.yml (branch filter "ain]" → [main]) — เขียนด้วย python กัน indentation พลาด
+          # ระวัง: ${{ ... }} ใน run block จะถูก GitHub แทนค่าก่อนส่งให้ bash — ต้องประกอบสตริงเอง
+          D = "${" + "{"
+          fixed = (
+              "name: deploy-worker\n"
+              "on:\n"
+              "  push:\n"
+              "    branches: [main]\n"
+              '    paths: ["worker/**"]\n'
+              "  workflow_dispatch:\n"
+              "jobs:\n"
+              "  deploy:\n"
+              "    runs-on: ubuntu-latest\n"
+              "    steps:\n"
+              "      - uses: actions/checkout@v4\n"
+              "      - uses: cloudflare/wrangler-action@v3\n"
+              "        with:\n"
+              "          apiToken: " + D + " secrets.CLOUDFLARE_API_TOKEN }}\n"
+              "          accountId: " + D + " secrets.CLOUDFLARE_ACCOUNT_ID }}\n"
+              "          workingDirectory: worker\n"
+              "          # secrets (GROQ_API_KEY ฯลฯ) ไม่อยู่ใน repo — ตั้งครั้งเดียวด้วย `wrangler secret put` และคงอยู่ข้าม deploy\n"
+          )
+          wf = ".github/workflows/deploy-worker.yml"
+          if open(wf, encoding="utf-8").read() != fixed:
+              with open(wf, "w", encoding="utf-8", newline="\n") as f:
+                  f.write(fixed)
+              changed.append(("M", ".github/workflows/deploy-worker.yml"))
+          if not changed:
+              print("worker/src และ deploy-worker.yml ตรงกับ production อยู่แล้ว — ไม่มีอะไรต้องทำ")
+              sys.exit(0)
+          for st, name in changed:
+              print(st, name)
+          print("TOTAL", len(changed), "files")
+          PY
+          git config user.name "sync-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A worker/src .github/workflows/deploy-worker.yml
+          git commit -m "sync: worker/src = live Cloudflare worker + fix deploy-worker.yml (v8)" || { echo "nothing to commit"; exit 0; }
+          git push
