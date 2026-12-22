@@ -36,6 +36,18 @@ const OPS = {
     privacy_level: 2, entity_type: 3, entity_metadata: { location: String(a.location ?? "ในเซิร์ฟเวอร์").slice(0, 100) } }, a.reason); return `สร้างกิจกรรมแล้ว id=${r.id}`; },
   async create_invite(c, a) { const id = channelId(c, need(a, "channel"));
     const r = await c.rest.request("POST", `/channels/${id}/invites`, { max_age: 604800, max_uses: Number(a.max_uses) || 0, unique: true }, a.reason); return `https://discord.gg/${r.code}`; },
+  // v8: rest passthrough — บอททำอะไรได้ Worker ก็สั่งได้ (path ที่มี {guild} จะถูกแทน id เซิร์ฟเวอร์ให้)
+  async rest(c, a) {
+    const method = String(need(a, "method") ?? "GET").toUpperCase();
+    if (!["GET", "POST", "PUT", "PATCH", "DELETE"].includes(method)) throw new Error(`method ไม่รองรับ: ${method}`);
+    const path = String(need(a, "path") ?? "").replace(/\{guild\}/g, c.guildId).replace(/\{guild_id\}/g, c.guildId);
+    if (!path.startsWith("/")) throw new Error("path ต้องขึ้นต้นด้วย /");
+    if (method === "DELETE" && /^\/guilds\/\d+$/.test(path.split("?")[0])) throw new Error("ห้ามลบเซิร์ฟเวอร์ (self-protection)");
+    let body;
+    if (a.body !== undefined && a.body !== null && a.body !== "") body = typeof a.body === "string" ? JSON.parse(a.body) : a.body;
+    const r = await c.rest.request(method, path, body, a.reason);
+    return r === undefined || r === null ? "สำเร็จ (ไม่มีเนื้อหาตอบกลับ)" : JSON.stringify(r).slice(0, 1500);
+  },
 };
 export const OP_NAMES = Object.keys(OPS);
 
