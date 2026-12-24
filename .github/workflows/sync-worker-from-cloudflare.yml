@@ -80,7 +80,7 @@ jobs:
               os.remove(os.path.join(base, name))
               changed.append(("D", name))
           # ซ่อม deploy-worker.yml (branch filter "ain]" → [main]) — เขียนด้วย python กัน indentation พลาด
-          # ระวัง: ${{ ... }} ใน run block จะถูก GitHub แทนค่าก่อนส่งให้ bash — ต้องประกอบสตริงเอง
+          # ระวัง: นิพจน์ template ของ GitHub ใน run block จะถูกแทนค่าก่อนส่งให้ bash — ต้องประกอบสตริงเอง (ดู D ด้านล่าง)
           D = "${" + "{"
           fixed = (
               "name: deploy-worker\n"
