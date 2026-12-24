@@ -1,5 +1,8 @@
 // Guardrails — ด่านคุณภาพก่อนสร้างช่อง/event
 // ป้องกัน: สร้างช่องซ้ำ / ตั้งชื่อกำกวม ("อีเวนต์ใหม่") / สร้างถี่เกินไป / กิจกรรมไม่มีแผน
+// v8 (22 ธ.ค.): คำสั่งตรงจาก owner (opts.direct) ข้ามด่าน "ชื่อกำกวม/โควตาถี่" —
+//   owner สั่งสร้าง "staff" ได้เลยโดยไม่ถูกปฏิเสธ (บัคเดิม: ชื่อสั้นกว่า 8 ตัวถูกบล็อกทั้งคำสั่งจริง)
+//   ด่าน "ชื่อซ้ำ" ยังตรวจเสมอ (กันสร้างช่องเดิมซ้ำสอง) — แต่โดนซ้ำจะแนะนำใช้ช่องเดิม ไม่ใช่ห้ามเฉยๆ
 // v6 (20 ธ.ค. เย็น): กิจกรรมที่ AI ริเริ่มเองต้องมี "แผน" จดไว้ก่อนเสมอ (owner กำหนด: ทุกอย่างต้องมีแผน)
 import { dc } from "./dc.js";
 import { getConfig, setConfig, audit } from "./db.js";
@@ -61,10 +64,12 @@ async function block(env, role, reason, extra = "") {
 }
 
 // ตรวจก่อนสร้างช่อง: ซ้ำ? ถี่เกิน? ชื่อกำกวม?
-async function guardCreateChannel(env, role, args) {
+async function guardCreateChannel(env, role, args, { direct = false } = {}) {
   const name = String(args?.name ?? "").trim();
   if (!name) return null; // ให้ tools.js จัดการ error เอง
 
+  // v8: คำสั่งตรงจาก owner ข้ามโควตาถี่ + ด่านชื่อกำกวม (แต่ยังตรวจชื่อซ้ำเสมอ)
+  if (!direct) {
   const wait = await cooldownLeft(env, role);
   if (wait > 0) {
     return block(
@@ -83,6 +88,7 @@ async function guardCreateChannel(env, role, args) {
       `ตั้งชื่อให้เฉพาะเจาะจงและสื่อความ เช่น "📣│ประกาศกิจกรรมรายสัปดาห์" ไม่ใช่ "ช่องใหม่"`
     );
   }
+  } // จบ !direct
 
   const existing = await listGuildChannels(env);
   const dup = existing.find((c) => similar(name, c.name));
@@ -173,8 +179,9 @@ async function guardCreateEvent(env, role, args, opts = {}) {
 // ตัวครอบ execTool — ทุกการเรียกเครื่องมือจาก agent ผ่านด่านนี้ก่อน
 export async function guardedExec(env, role, tool, args, opts = {}) {
   try {
+    // v8: คำสั่งตรงจาก owner → ข้ามด่านชื่อกำกวม/โควตา (ยังตรวจชื่อซ้ำเสมอ ด้านล่าง)
     if (tool === "discord_create_channel" && !opts.fromQueue) {
-      const refusal = await guardCreateChannel(env, role, args);
+      const refusal = await guardCreateChannel(env, role, args, { direct: opts.direct });
       if (refusal) return refusal;
     }
     if (tool === "discord_create_event" && !opts.fromQueue) {

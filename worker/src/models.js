@@ -180,11 +180,13 @@ function parseDur(s) {
 
 function sleep(ms) { return new Promise((res) => setTimeout(res, ms)); }
 
-async function recordUsage(env, modelName, tokens, isErr) {
+async function recordUsage(env, modelName, tokens, isErr, cached = 0, why = "") {
     // agent_usage เข้าไม่ได้ด้วย key ปัจจุบัน (RLS) — บันทึกลง agent_audit แทน
-    // รูปแบบ: role=system, tool=model:<ชื่อ>, result="tokens=N" — ดูสถิติได้ด้วย db_select
+    // รูปแบบ: role=system, tool=model:<ชื่อ>, result="tokens=N cached=M" — ดูสถิติได้ด้วย db_select
+    // v8.1: cached = จำนวน token ที่โดน prompt cache ของ Groq (ไม่นับโควตา) — วัดได้ว่าแคชทำงานจริง
+    // v8.1b: why = สาเหตุตอนล้ม (เช่น "429 ra=600s rem=0") — แยก TPM/TPD/401 ได้จาก audit เลย
     try {
-      await audit(env, "system", `model:${modelName}`, { tokens: tokens || 0 }, !isErr, isErr ? `error tokens=${tokens || 0}` : `tokens=${tokens || 0}`);
+      await audit(env, "system", `model:${modelName}`, { tokens: tokens || 0, cached: cached || 0 }, !isErr, isErr ? `error ${why || "?"} tokens=${tokens || 0}` : `tokens=${tokens || 0}${cached ? ` cached=${cached}` : ""}${why ? ` ${why}` : ""}`);
     } catch (e) { /* บันทึกไม่ได้ไม่ให้กระทบงานหลัก */ }
   }
 
@@ -193,6 +195,10 @@ async function recordUsage(env, modelName, tokens, isErr) {
     const GROQ_NEXT_SLOT = new Map();
     const GROQ_MIN_GAP_MS = 350;
     let GROQ_RR = 0;
+    // v8.2 sticky key: ยึดคีย์เดียวต่อโมเดลจนกว่าจะพัง เพื่อให้ prompt cache ของ Groq (ผูกกับองค์กร) ได้ prefix เดิมต่อเนื่อง
+    // การสลับคีย์=สลับองค์กรทุก call ทำให้ cached=0 ทั้ง 418 call (งานวิจัยรอบ 2, 24 ธ.ค.) — ต้นทุนคือโควตารวมเหลือใช้ไม่พร้อมกันชั่วขณะ แลกกับแคชฟรี
+    let GROQ_STICKY = new Map(); // model -> keyId (หน่วยความจำ isolate) + persist ลง agent_config เพื่อข้าม cold start
+    const STICKY_TTL_MS = 90 * 60e3; // ยึดยาวสุด 90 นาที (แคช Groq หมดอายุ 2 ชม. — เก็บให้อยู่ในช่วงมีชีวิต)
 
     function groqKeys(env) {
       return [env.GROQ_API_KEY, env.GROQ_API_KEY_2]
@@ -200,9 +206,33 @@ async function recordUsage(env, modelName, tokens, isErr) {
         .filter(Boolean);
     }
     const cdName = (model, keyId) => `groq|${model}|${keyId}`;
+    // v8.2: อ่าน sticky ที่ persist ไว้ (ข้าม cold start) — รูปแบบ "k1:1740000000000"
+    function loadSticky(cfg, model) {
+      const raw = cfg?.[`groq_sticky_${model}`];
+      if (!raw) return null;
+      const m = String(raw).match(/^(k\d):(\d+)$/);
+      if (!m) return null;
+      const [, keyId, at] = m;
+      if (Date.now() - Number(at) > STICKY_TTL_MS) return null;
+      return keyId;
+    }
+    function saveSticky(env, model, keyId) {
+      GROQ_STICKY.set(model, keyId);
+      setConfig(env, `groq_sticky_${model}`, `${keyId}:${Date.now()}`).catch(() => {});
+    }
+    function clearSticky(env, model) {
+      GROQ_STICKY.delete(model);
+      setConfig(env, `groq_sticky_${model}`, "").catch(() => {});
+    }
 
-    function pickKey(keys, model, tried) {
+    function pickKey(keys, model, tried, cfg) {
       const now = Date.now();
+      // v8.2 sticky: มีคีย์ที่กำลังยึดอยู่และยังไม่พัง/ไม่ถูกลองแล้ว → ใช้ต่อทันที (ไม่สนคะแนนโควตา)
+      let stickyId = GROQ_STICKY.get(model) || loadSticky(cfg, model);
+      if (stickyId && !tried.has(stickyId) && !cooldownUntil(cdName(model, stickyId))) {
+        const k = keys.find((x) => x.id === stickyId);
+        if (k) return k;
+      }
       const ready = keys.filter((k) => !tried.has(k.id) && !cooldownUntil(cdName(model, k.id)));
       if (!ready.length) return null;
       const score = (k) => {
@@ -223,15 +253,17 @@ async function recordUsage(env, modelName, tokens, isErr) {
       if (at > now) await sleep(at - now);
     }
 
-    async function groqRequest(env, payload) {
+    async function groqRequest(env, payload, cfg) {
       const model = payload.model;
       const keys = groqKeys(env);
       const tried = new Set();
       let last = null;
       for (;;) {
-        const k = pickKey(keys, model, tried);
+        const k = pickKey(keys, model, tried, cfg);
         if (!k) break;
         tried.add(k.id);
+        // v8.2: ยึดคีย์นี้ต่อ (แคช prefix ของ org เดิม) — เฉพาะเมื่อได้คีย์จากการเลือกใหม่ ไม่ใช่ครั้งแรกของ sticky เดิม
+        if (GROQ_STICKY.get(model) !== k.id) saveSticky(env, model, k.id);
         await reserveSlot(k.id);
         let res, bodyTxt;
         try {
@@ -266,7 +298,9 @@ async function recordUsage(env, modelName, tokens, isErr) {
           waitMs = Math.min(Math.max(waitMs || 60e3, 5e3), 24 * 36e5);
           setCooldown(cdName(model, k.id), waitMs);
           await persistCooldown(env, cdName(model, k.id), waitMs);
-          await recordUsage(env, model, 0, true);
+          if (GROQ_STICKY.get(model) === k.id) clearSticky(env, model); // v8.2: คีย์ที่ยึดอยู่พัง → ปล่อยให้เลือกใหม่รอบถัดไป
+          const remH2 = res.headers.get("x-ratelimit-remaining-tokens");
+          await recordUsage(env, model, 0, true, 0, `${res.status} ra=${retryAfter || "?"}s rem=${remH2 ?? "?"} key=${k.id} ${msg.slice(0, 90)}`);
           last = out;
           continue;
         }
@@ -310,7 +344,7 @@ async function recordUsage(env, modelName, tokens, isErr) {
                   ...(modelName.includes("gpt-oss") ? { reasoning_effort: "low" } : {}),
                 };
                 if (!isReasoning) payload.max_tokens = maxTokens;
-                const r = await groqRequest(env, payload);
+                const r = await groqRequest(env, payload, LIVE_CFG);
                 if (r.allCooling) { attempts.push(`${short}: ทุก key พัก`); break; }
                 if (r.networkError) { attempts.push(`${short}: ${r.networkError.slice(0, 80)}`); break; }
                 const { res, bodyTxt, json, keyId } = r;
@@ -327,7 +361,8 @@ async function recordUsage(env, modelName, tokens, isErr) {
                   break;
                 }
                 const content = json?.choices?.[0]?.message?.content;
-                await recordUsage(env, modelName, json?.usage?.total_tokens || 0, false);
+                const cachedTk = json?.usage?.prompt_tokens_info?.cached_tokens ?? json?.usage?.prompt_tokens_details?.cached_tokens ?? 0;
+                await recordUsage(env, modelName, json?.usage?.total_tokens || 0, false, cachedTk, `key=${keyId}`);
                 if (content && String(content).trim()) return content;
                 attempts.push(`${short}/${keyId}/r${round}: empty (finish=${json?.choices?.[0]?.finish_reason ?? "?"})`);
                 if (round === 1) continue;
@@ -458,14 +493,16 @@ async function toolChat(env, { system, messages, tools, maxTokens = 2000 }) {
       ...(modelName.includes("gpt-oss") ? { reasoning_effort: "low" } : {}),
     };
     try {
-      const r = await groqRequest(env, payload);
+      const r = await groqRequest(env, payload, LIVE_CFG);
       if (r.allCooling) { attempts.push(`${short}: ทุก key พัก`); continue; }
       if (r.networkError) { attempts.push(`${short}: ${r.networkError.slice(0, 80)}`); continue; }
       if (!r.res.ok) { attempts.push(`${short}/${r.keyId}: ${r.res.status} ${String(r.json?.error?.message || r.bodyTxt).replace(/\s+/g, " ").slice(0, 170)}`); continue; }
       const message = r.json?.choices?.[0]?.message;
       const tokens = r.json?.usage?.total_tokens || 0;
-      await recordUsage(env, modelName, tokens, false);
-      if (message) return { message, model: modelName, tokens };
+      // v8.1: อ่าน cached_tokens (Groq ใช้ prompt_tokens_info — รองรับชื่อ prompt_tokens_details ของสเปก OpenAI ด้วย)
+      const cached = r.json?.usage?.prompt_tokens_info?.cached_tokens ?? r.json?.usage?.prompt_tokens_details?.cached_tokens ?? 0;
+      await recordUsage(env, modelName, tokens, false, cached, `key=${r.keyId}`);
+      if (message) return { message, model: modelName, tokens, cached };
       attempts.push(`${short}: ตอบกลับว่าง`);
     } catch (err) {
       attempts.push(`${short}: ${String(err.message).slice(0, 80)}`);

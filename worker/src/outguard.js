@@ -26,6 +26,9 @@ const TOOL_TH = {
   db_select: "อ่านฐานข้อมูล",
   notify_staff: "โพสต์ข้อความช่อง staff",
   send_owner_card: "ส่งหน้าต่างยืนยันถึง owner",
+  dm_user: "ส่งข้อความส่วนตัว (DM)",
+  discord_api: "เรียก Discord API โดยตรง",
+  delegate: "มอบงานให้เพื่อนร่วมทีม",
 };
 const ARG_TH = {
   channel: "ช่อง", reason: "เหตุผล", user_id: "รหัสสมาชิก", role_id: "รหัส role",

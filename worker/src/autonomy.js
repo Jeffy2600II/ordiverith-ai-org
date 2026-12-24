@@ -179,7 +179,19 @@ async function remindPending(env) {
 // ───────── ตารางปลุก v7 — รอบตรวจ + วงจรรายสัปดาห์ ─────────
 // v7 ยกเลิก activityAware (ข้ามรอบเมื่อเงียบ) — เวลาเงียบคือเวลาที่บริษัทต้องสร้างงานเอง
 //   ทุกรอบเช็กโครงการของตัวเองก่อน (initiative_list) → มีงานค้างให้ทำต่อทันที
-const CHECK_GOAL = `รอบตรวจประจำตำแหน่ง (บริษัทขับเคลื่อนตัวเอง — ไม่รอให้มีคำถาม): (1) ดูโครงการที่ยังเดินอยู่ด้วย initiative_list ถ้ามีงานย่อยของคุณค้างอยู่ในโครงการ active ให้ลงมือทำต่อทันทีแล้วรายงานด้วย initiative_update (2) ตรวจงานที่คุณเคยมอบหมายให้เพื่อนร่วมทีมด้วย my_delegations — งานไหนเงียบนานให้ไล่ตาม อย่ามอบซ้ำ (3) ดูภาพรวมเซิร์ฟเวอร์ด้วย discord_overview และเรื่องค้างจากความจำ (memory_search) (4) ถ้าไม่มีอะไรค้างเลย ให้ประเมินว่ามีสิ่งใดที่องค์กรควรทำต่อแบบเป็นโครงการ — ถ้ามีข้อมูลจริงสนับสนุน เสนอด้วย propose_initiative (อย่าเสนอถ้าไม่มีเหตุผลจากข้อมูลจริง) (5) ตอบสั้นๆ ว่า NOOP เฉพาะเมื่อพิจารณาครบแล้วจริงๆ ไม่มีอะไรคุ้มค่าจะทำ`;
+// v8.2 (งานวิจัยรอบ 2, 24 ธ.ค.): ฝังสรุปสถานะโครงการลง goal ล่วงหน้าแทนการสั่งให้โมเดลเรียก initiative_list
+//   เอง — เดิมเผาโควตาโมเดล 43 ครั้งเพื่อคำตอบ "ไม่มีโครงการ" ที่ระบบรู้อยู่แล้วจาก DB (deterministic)
+async function initiativesSnapshot(env) {
+  const rows = (await sb(env, "GET", `agent_initiatives?order=updated_at.desc&limit=15&select=id,title,status,owner_role,tasks,updated_at`).catch(() => [])) ?? [];
+  if (!rows.length) return "ปัจจุบันไม่มีโครงการในระบบเลย (ตรวจตอนสร้างงานนี้) — ข้ามขั้นดูโครงการไปทำขั้นถัดไปได้เลย";
+  const st = { proposed: "รอพิจารณา", active: "เดินหน้า", paused: "พัก", done: "เสร็จ", dropped: "ยกเลิก" };
+  return "สถานะโครงการล่าสุด (ตรวจตอนสร้างงานนี้ — ต้องการรายละเอียดค่อยเรียก initiative_list):\n" + rows.map((r) => {
+    const tasks = Array.isArray(r.tasks) ? r.tasks : [];
+    const doneN = tasks.filter((t) => t?.status === "done").length;
+    return `#${r.id} [${st[r.status] ?? r.status}][เจ้าของ ${String(r.owner_role).toUpperCase()}] ${r.title}${tasks.length ? ` — งาน ${doneN}/${tasks.length} เสร็จ` : ""}`;
+  }).join("\n");
+}
+const CHECK_GOAL = `รอบตรวจประจำตำแหน่ง (บริษัทขับเคลื่อนตัวเอง — ไม่รอให้มีคำถาม):\n[สถานะโครงการ]\n(1) ถ้ามีงานย่อยของคุณค้างอยู่ในโครงการที่เดินหน้า ให้ลงมือทำต่อทันทีแล้วรายงานด้วย initiative_update (2) ตรวจงานที่คุณเคยมอบหมายให้เพื่อนร่วมทีมด้วย my_delegations — งานไหนเงียบนานให้ไล่ตาม อย่ามอบซ้ำ (3) ดูภาพรวมเซิร์ฟเวอร์ด้วย discord_overview และเรื่องค้างจากความจำ (memory_search) (4) ถ้าไม่มีอะไรค้างเลย ให้ประเมินว่ามีสิ่งใดที่องค์กรควรทำต่อแบบเป็นโครงการ — ถ้ามีข้อมูลจริงสนับสนุน เสนอด้วย propose_initiative (อย่าเสนอถ้าไม่มีเหตุผลจากข้อมูลจริง) (5) ตอบสั้นๆ ว่า NOOP เฉพาะเมื่อพิจารณาครบแล้วจริงๆ ไม่มีอะไรคุ้มค่าจะทำ`;
 
 const WEEKLY_PLAN_GOAL = `ประชุมวางแผนรายสัปดาห์ (จันทร์ 09:00 ไทย — หน้าที่สำคัญที่สุดของสัปดาห์): (1) ดูโครงการทั้งหมดด้วย initiative_list (ครั้งเดียวเห็นทุกสถานะ) (2) ทบทวนผลสัปดาห์ที่แล้วจากความจำ (memory_search คำว่า 'แผน') และสรุปผลโครงการที่จบแล้ว (3) ตัดสินใจ: โครงการ proposed ไหนคุ้มค่า → อนุมัติเป็น active ด้วย initiative_update (ระบบจะ kick-off งานเข้าคิวทุกตำแหน่งอัตโนมัติ) — โครงการไหนไม่คุ้ม → dropped พร้อมเหตุผล (4) ถ้ายังไม่มีโครงการเดินหน้าเลย ให้ออกแบบ 1-2 โครงการที่ทำได้จริงจากข้อมูล discord_overview แล้วเสนอ (propose_initiative) และอนุมัติทันทีถ้าเห็นคุ้ม (5) จดแผนสัปดาห์นี้ด้วย note_write (shared=true) ให้ทีมใช้ร่วมกัน แล้วรายงานสรุปแผนสัปดาห์เป็นการ์ดที่ช่องที่เหมาะสม`;
 
@@ -219,7 +231,11 @@ async function heartbeat(env, time) {
     // v7: ไม่มีการข้ามรอบเมื่อเงียบอีกต่อไป — เงียบ = เวลาทำงานของบริษัท (รอบตรวจจะพาไปเช็กโครงการเอง)
 
     await setConfig(env, hbKey, new Date().toISOString());
-    await sb(env, "POST", "agent_tasks", { role: hb.role, goal: hb.goal, source: hb.source }, "return=minimal");
+    // v8.2: ฝังสถานะโครงการจริง (จาก DB ตรง ๆ) ลง goal — โมเดลไม่ต้องเผาโควตาเรียก initiative_list เอง
+    const goal = hb.goal.includes("[สถานะโครงการ]")
+      ? hb.goal.replace("[สถานะโครงการ]", await initiativesSnapshot(env))
+      : hb.goal;
+    await sb(env, "POST", "agent_tasks", { role: hb.role, goal, source: hb.source }, "return=minimal");
   }
 
   // keep-alive Supabase ชั่วโมงละครั้ง

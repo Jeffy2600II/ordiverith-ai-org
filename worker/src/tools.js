@@ -1,5 +1,13 @@
-// worker/src/tools.js — เครื่องมือของแต่ละตำแหน่ง (v7, 21 ธ.ค. 2026)
-// เปลี่ยนแปลงสำคัญ:
+// worker/src/tools.js — เครื่องมือของแต่ละตำแหน่ง (v8, 22 ธ.ค. 2026)
+// เปลี่ยนแปลงสำคัญ v8 "AI คุมบอทโดยตรง":
+//   · discord_api: เครื่องมือสากล — AI เรียก endpoint ไหนของ Discord ก็ได้ (method+path+body)
+//     ครอบคลุมทุกกรณีที่เครื่องมือจำเพาะไม่ครบ (แก้สิทธิ์ช่อง, reaction, thread, emoji, webhook,
+//     แก้ข้อความ, pin, forum post ฯลฯ) — มีแค่บัญชีดำ endpoint อันตราย + กั้นช่วง rate limit
+//   · dm_user: ส่ง DM หาสมาชิกโดยตรง (แก้บัค CTO ตอบ owner ใน DM ไม่ได้)
+//   · delegate ทำทันที: เรียก processTask ใน tool เลย ไม่รอ cron (เดิมรอ heartbeat นานถึง 2 ชม.)
+//   · cf_get: ตรวจจับ placeholder CF_ACCOUNT_ID (your_account_id) → บอกวิธีแก้ชัดเจน
+//   · ทุกเครื่องมือเดิมยังใช้ได้ครบ — discord_api คือ "ประตูเพิ่ม" ไม่ใช่การแทนที่
+// เปลี่ยนแปลงสำคัญ v7:
 //   · v7 ใหม่: propose_initiative / initiative_list / initiative_update — ระบบโครงการ "บริษัทขับเคลื่อนตัวเอง"
 //     (เสนอ → อนุมัติ active → kick-off งานเข้าคิวอัตโนมัติ → รายงานความคืบหน้า → ปิดพร้อมสรุปผล)
 //   · งานเสี่ยงสูงจาก "สมาชิกร้องขอ" ไม่ใช่ข้อผิดพลาดอีกต่อไป → ระบบส่ง "หน้าต่างยืนยัน" (ปุ่มกด) ให้ owner เสมอ
@@ -13,6 +21,12 @@ import { createPending } from "./approval.js";
 import { describeAction, safeText } from "./outguard.js";
 import { openMeeting } from "./meetings.js";
 import { proposeInitiative, updateInitiative, listInitiatives } from "./initiatives.js";
+// v8: delegate ทำทันที — import processTask แบบ lazy (กัน circular import: agent.js → guard.js → tools.js → agent.js)
+let processTaskFn = null;
+async function runTaskNow(env, taskId, opts) {
+  if (!processTaskFn) processTaskFn = (await import("./agent.js")).processTask;
+  return processTaskFn(env, taskId, opts);
+}
 
 const ROLES = ["ceo", "coo", "cto", "cmo", "chro"];
 
@@ -341,6 +355,65 @@ const TOOLS = {
     },
   },
 
+  // ───── v8: DM + Discord API สากล (AI คุมบอทโดยตรง) ─────
+  dm_user: {
+    risk: "low", roles: ROLES,
+    desc: "ส่งข้อความส่วนตัว (DM) หาสมาชิกโดยตรง — ใช้ตอบ/ติดต่อสมาชิกนอกช่อง เช่น owner ขอให้ติดต่อเขาทาง DM หรือส่งข้อมูลส่วนตัวให้สมาชิก (ภาษาไทย สุภาพ ไม่สแปม)",
+    args: { user_id: "รหัสสมาชิก (id)", message: "ข้อความภาษาไทย" },
+    async run(env, a) {
+      const uid = String(needArg(a, "user_id")).trim();
+      if (!/^\d{5,}$/.test(uid)) throw new Error("user_id ต้องเป็นรหัสตัวเลขของสมาชิก (ดูได้จาก discord_overview หรือ discord_api GET /guilds/{guild}/members)");
+      const msg = await safeText(env, String(needArg(a, "message")).slice(0, 1800), { where: "dm_user" });
+      await dmUser(env, uid, `**[ORDIVERITH ส่งถึงคุณ]**\n${msg}`);
+      return "ส่ง DM เรียบร้อยแล้ว";
+    },
+  },
+  discord_api: {
+    risk: "low", roles: ROLES,
+    desc: "เรียก Discord API โดยตรงแบบสากล — ทำได้ทุกอย่างที่บอททำได้: แก้สิทธิ์ช่อง (PATCH /channels/{id} + permission_overwrites), แก้ข้อความ (PATCH /channels/{id}/messages/{mid}), reaction (/reactions/emoji/@me), pin, thread, ปักหมุด, emoji ของเซิร์ฟเวอร์, webhook, กิจกรรม, ดึงข้อความเก่า, ปรับ role ฯลฯ · path ไม่ต้องมี /api/v10 นำหน้า · เขียน path แทน id ได้: {guild} {me}",
+    args: { method: "GET|POST|PATCH|PUT|DELETE", path: "เช่น /channels/{id}/messages?limit=5 หรือ /guilds/{guild}/members/@me", body: "JSON object (ถ้ามี)", reason: "เหตุผล (ถ้ามี)" },
+    async run(env, a, ctx) {
+      const method = String(needArg(a, "method") ?? "").toUpperCase();
+      if (!["GET", "POST", "PATCH", "PUT", "DELETE"].includes(method)) throw new Error("method ต้องเป็น GET|POST|PATCH|PUT|DELETE");
+      let raw = String(needArg(a, "path")).trim();
+      if (!raw.startsWith("/")) raw = "/" + raw;
+      raw = raw.replace(/^\/\/api\/v\d+\/?/, ""); // ตัด /api/v10 ถ้าโมเดลใส่มา
+      // แทน placeholder: {guild} {me} — ช่วยให้ไม่ต้องจำ id
+      if (/\{guild\}/.test(raw)) raw = raw.replace(/\{guild\}/g, await guildId(env));
+      if (/\{me\}/.test(raw)) {
+        const cfg = await getConfig(env);
+        raw = raw.replace(/\{me\}/g, cfg.bot_id ?? "@me");
+      }
+      // บัญชีดำ (scoped ตาม method): action ที่ร้ายแรงถอนยาก — ต้องผ่านเครื่องมือเฉพาะที่มีการ์ดยืนยันเสมอ
+      //   สังเกต: Discord ใช้ DELETE /channels/{id} ลบช่อง (ไม่มี suffix /delete) และ
+      //   PATCH /channels/{id} (แก้ช่อง) ต้องอนุญาต — จึงต้องจับคู่ method+path เท่านั้น
+      const BLACK = [
+        ["DELETE", /\/guilds\/[^/]+$/],                 // ยุบเซิร์ฟเวอร์
+        ["DELETE", /\/channels\/[^/]+$/],               // ลบช่อง → ใช้ discord_delete_channel (มีการ์ดยืนยัน)
+        ["DELETE", /\/guilds\/[^/]+\/roles\/[^/]+$/],  // ลบ role → ใช้ discord_delete_role
+        ["DELETE", /\/guilds\/[^/]+\/members\/[^/]+$/], // เตะสมาชิก → ใช้ discord_kick_member
+        ["PUT",    /\/guilds\/[^/]+\/bans\/[^/]+$/],   // แบน → ใช้ discord_ban_member (DELETE แบน = ปลดแบน อนุญาต)
+        ["DELETE", /\/invites\/[^/]+$/],                // ลบคำเชิญ
+      ];
+      const pathOnly = raw.split("?")[0];
+      if (BLACK.some(([m, re]) => method === m && re.test(pathOnly))) {
+        throw new Error(`endpoint นี้อยู่ในบัญชีดำของ discord_api (action ถอนยาก) — ใช้เครื่องมือเฉพาะที่มีการ์ดยืนยันแทน เช่น discord_delete_channel / discord_kick_member / discord_ban_member`);
+      }
+      let body;
+      if (a.body !== undefined && a.body !== null && String(a.body).trim()) {
+        if (typeof a.body === "object") body = a.body;
+        else {
+          try { body = JSON.parse(String(a.body)); } catch { throw new Error("body ต้องเป็น JSON object เช่น {\"topic\":\"...\",\"rate_limit_per_user\":5}"); }
+        }
+      }
+      const out = await dc(env, method, raw, body, a.reason ? `${ctx.role} discord_api` : undefined);
+      // ตอบเป็นข้อความอ่านง่าย: สำเร็จ = สั้นๆ, ผลลัพธ์ = JSON ตัดสั้น
+      if (out === null || out === undefined) return `สำเร็จ (${method} ${raw.split("?")[0]})`;
+      const j = JSON.stringify(out);
+      return j.length > 1500 ? j.slice(0, 1500) + "…" : j;
+    },
+  },
+
   // ───── ภายใน: รายงาน ─────
   notify_staff: {
     risk: "low", roles: ROLES,
@@ -465,7 +538,15 @@ const TOOLS = {
         user_id: p.user_id ?? null,
       });
       const id = row?.[0]?.id;
-      return `มอบงานให้ ${to.toUpperCase()} แล้ว (งาน #${id}) — เขาจะลงมือแล้วรายงานผลกลับมาเอง ตรวจสถานะได้ด้วย my_delegations${p.reply_channel_id ? " (ผู้ใช้ที่รออยู่จะได้รับผลในช่องเดิมอัตโนมัติ)" : ""}`;
+      // v8 "ทำทันที ไม่ใช่งานค้าง": ประมวลผลงานลูกทันทีที่มอบ (งบเวลา 12 วิ ไม่แย่งงบงานแม่)
+      //   ทำเสร็จ → notifyParent ส่งผลกลับมาเป็น history ของงานนี้อัตโนมัติ
+      //   ยังไม่เสร็จ (โมเดลพัก/เวลาไม่พอ) → cron รอบถัดไป (ทุก 5 นาที) เก็บงานต่อเอง
+      const r = await runTaskNow(env, id, { budgetMs: 12e3 }).catch((e) => ({ done: false, error: e.message }));
+      if (r?.done) {
+        return `มอบงานให้ ${to.toUpperCase()} แล้ว (งาน #${id}) — เขาลงมือเสร็จแล้วในรอบเดียวกัน:
+${String(r.text ?? "").slice(0, 900)}`;
+      }
+      return `มอบงานให้ ${to.toUpperCase()} แล้ว (งาน #${id}) — เขากำลังลงมือ ผลจะรายงานกลับมาเอง (ตรวจได้ด้วย my_delegations${p.reply_channel_id ? " — ผู้ใช้ที่รออยู่จะได้รับผลในช่องเดิม" : ""})`;
     },
   },
   my_delegations: {
@@ -646,6 +727,10 @@ const TOOLS = {
     desc: "อ่านข้อมูลจาก Cloudflare API (GET) เช่น /accounts/{account}/workers/scripts — {account} แทน account id",
     args: { path: "เส้นทาง API" },
     async run(env, a) {
+      // v8: CF_ACCOUNT_ID ยังเป็น placeholder ใน production → บอกวิธีแก้ชัด แทน error 404 ลึกลับ
+      if (!env.CF_ACCOUNT_ID || /your_account_id|xxx|example/i.test(String(env.CF_ACCOUNT_ID))) {
+        throw new Error("CF_ACCOUNT_ID ยังไม่ได้ตั้งค่าจริง (ยังเป็นค่า placeholder) — ให้ owner รัน: npx wrangler secret put CF_ACCOUNT_ID หรือตั้ง Vars ในหน้า Cloudflare dashboard → Workers → ordiverith-ai-csuite → Settings → Variables (ค่าจริงคือ account id ของ Cloudflare 32 ตัวอักษร)");
+      }
       const out = await cfApi(env, "GET", String(needArg(a, "path")));
       return JSON.stringify(out).slice(0, 1800);
     },

@@ -81,7 +81,8 @@ async function handleInternal(request, env, ctx, url) {
 
     // v7.2: suppressChannelReply — เสร็จแบบ synchronous แล้ว gateway เป็นคนส่งคำตอบเอง
     //   (กันส่งซ้ำสองรอบ) ส่วนงานที่พักไว้รอคำตอบเพื่อนร่วมทีม รอบถัดไป cron จะส่งเองปกติ
-    const result = (await processTask(env, taskId, { budgetMs: 25e3, suppressChannelReply: true })) ?? { done: false };
+    // v8.1: งบ 25s → 45s ตามดีไซน์ v8 (gateway รอ 90s) — รองรับ delegate inline (ลูก 12s) + สรุปในรอบเดียว
+    const result = (await processTask(env, taskId, { budgetMs: 45e3, suppressChannelReply: true })) ?? { done: false };
     return Response.json({
       ok: true,
       task_id: taskId,
@@ -206,6 +207,8 @@ async function handleCommandCore(interaction, env, ctx) {
         interaction_expires: new Date(Date.now() + 14 * 6e4).toISOString(),
         // v7.2: แนบช่องที่ใช้คำสั่ง — ให้งานที่ถูกมอบต่อส่งผลมาช่องเดิมได้
         reply_channel_id: interaction.channel_id ? String(interaction.channel_id) : null,
+        // v8: แนบ user_id ของผู้ถาม + message id — ให้ dm_user และการอ้างอิงข้อความทำงานครบ
+        user_id: String(userId),
       }).catch((err) => (console.error("create task failed:", err.message), null));
       const taskId = created?.[0]?.id;
       if (!taskId) return ephemeral("บันทึกงานไม่สำเร็จ (Supabase) ลองใหม่อีกครั้ง");
@@ -213,9 +216,14 @@ async function handleCommandCore(interaction, env, ctx) {
       return { type: 5 };
     }
     case "briefing": {
-      const rows = (await sb(env, "GET", "agent_tasks?source=in.(owner,member)&status=eq.done&order=id.desc&limit=15").catch(() => [])) ?? [];
+      // v8: ดึง result มาแสดงด้วย — แก้บัค "เสร็จแล้วแต่ไม่เจออะไรเลย" (เดิม SELECT ไม่มี result ช่องเลย)
+      const rows = (await sb(env, "GET", "agent_tasks?source=in.(owner,member)&status=eq.done&order=id.desc&limit=15&select=id,role,goal,result,created_at").catch(() => [])) ?? [];
       const list = rows.length
-        ? rows.map((r, i) => `${i + 1}. [${r.role}] ${String(r.goal).replace(/^\[สมาชิก[^\]]*\]\s*/, "").slice(0, 80)}`).join("\n")
+        ? rows.map((r, i) => {
+            const q = String(r.goal).replace(/^\[สมาชิก[^\]]*\]\s*/, "").slice(0, 60);
+            const res = String(r.result ?? "").replace(/\s+/g, " ").slice(0, 100);
+            return `${i + 1}. [${r.role}] ${q}${res && res !== "[ตอบผู้ใช้แล้ว]" ? `\n   → ${res}` : ""}`;
+          }).join("\n")
         : "ยังไม่มีบทสนทนาล่าสุดให้สรุป (ดูบทสนทนาเต็มได้ใน Discord ตามปกติ)";
       return visible(`**📋 สรุปคำถาม/กิจกรรมล่าสุดของทีม AI**\n${list}`);
     }
