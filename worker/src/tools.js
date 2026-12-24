@@ -546,7 +546,9 @@ const TOOLS = {
         return `มอบงานให้ ${to.toUpperCase()} แล้ว (งาน #${id}) — เขาลงมือเสร็จแล้วในรอบเดียวกัน:
 ${String(r.text ?? "").slice(0, 900)}`;
       }
-      return `มอบงานให้ ${to.toUpperCase()} แล้ว (งาน #${id}) — เขากำลังลงมือ ผลจะรายงานกลับมาเอง (ตรวจได้ด้วย my_delegations${p.reply_channel_id ? " — ผู้ใช้ที่รออยู่จะได้รับผลในช่องเดิม" : ""})`;
+      // v8.3 (P1 รายงานรอบ 3): แจ้งกรอบเวลาที่ควรรอให้ชัด — ผู้ใช้ไม่ต้องเดาว่า "กำลังทำ" คือนานแค่ไหน
+      //   รอบถัดไปของ cron = ภายใน 5 นาที, ถ้าโควตาโมเดลติดขัดจะขยับเป็นหลัก 10-15 นาที
+      return `มอบงานให้ ${to.toUpperCase()} แล้ว (งาน #${id}) — เขากำลังลงมือ ผลจะรายงานกลับมาเองภายใน ~5 นาที (รอบคิวถัดไป; ถ้าช่วงนั้นโควตาโมเดลติดขัดจะช้ากว่านั้น เต็มที่ไม่เกิน ~15 นาที) ตรวจได้ตลอดด้วย my_delegations${p.reply_channel_id ? " — ผู้ใช้ที่รออยู่จะได้รับผลในช่องเดิมอัตโนมัติ" : ""}`;
     },
   },
   my_delegations: {
@@ -815,8 +817,31 @@ async function postStaff(env, message) {
 // ───── เลือกเครื่องมือตามตำแหน่ง/ความไว้ใจ ─────
 // งานของสมาชิก (ไม่ trusted) เห็นเครื่องมือเสี่ยงสูงได้ด้วย — แต่จะถูกเปลี่ยนเป็น "หน้าต่างยืนยัน"
 // ให้ owner กดเสมอ (ดู execTool) ตามหลัก "มีคำสั่งปั๊บ ส่งหน้าต่างมายืนยัน"
+//
+// v8.3 Token Diet ขั้นที่ 2 (แผน P0-2 รายงานรอบ 3): แยกเครื่องมือเป็น 2 ชั้น
+//   · core  = ชุดที่ "ส่งเป็น schema ให้โมเดลทุก call" — เครื่องมือที่ใช้จริงบ่อย + ตัวที่ทำอะไรแทนไม่ได้
+//   · extended = ชั้นลับหลัง — "ไม่" ส่ง schema (ประหยัด token ทุก call) แต่ execTool ยังรันได้เต็มสิทธิ์
+//     เพราะ discord_api คือประตูสากลที่ครอทุก action ของ Discord อยู่แล้ว โมเดลจึงไม่ตัน:
+//     เรียกเครื่องมือจำเพาะที่ซ่อนอยู่ไม่ได้ → ไปทาง discord_api (method+path+body) ได้เสมอ
+//   กติกานี้ทำให้ prompt เบาลงหลายพัน token/call โดยไม่ลดขีดความสามารถจริงของระบบ
+const CORE_TOOLS = new Set([
+  // ทุกตำแหน่ง: ชุดสื่อสารองค์กร + ความจำ + โครงการ
+  "discord_overview", "discord_list_channels", "discord_send_message",
+  "dm_user", "discord_api",
+  "note_write", "memory_search",
+  "delegate", "my_delegations", "message_colleague", "ask_colleague",
+  "propose_initiative", "initiative_list", "initiative_update",
+  // เฉพาะตำแหน่ง (จะกรองซ้ำกับ roles อยู่แล้วใน toolsFor)
+  "cf_get", "db_select", "propose_improvement",   // cto
+  "call_meeting",                                  // ทุกตำแหน่งเสนอวาระได้
+  "discord_delete_channel",                        // เสี่ยงสูงที่ใช้จริงบ่อยสุด (มีการ์ดยืนยันเฉพาะตัว)
+]);
 function toolsFor(role, { trusted = true } = {}) {
   return Object.entries(TOOLS).filter(([, t]) => t.roles.includes(role) && (trusted || t.memberSafe || t.risk === "high"));
+}
+// v8.3: ชุดที่ส่งเป็น schema จริงต่อ call = core เท่านั้น (extended ยังรันได้ผ่าน execTool/discord_api)
+function schemaToolsFor(role, { trusted = true } = {}) {
+  return toolsFor(role, { trusted }).filter(([name]) => CORE_TOOLS.has(name));
 }
 function describeTools(tools) {
   return tools
@@ -859,4 +884,4 @@ async function execTool(env, role, name, args, { trusted = true, fromQueue = fal
   }
 }
 
-export { TOOLS, describeTools, execTool, postStaff, toolsFor, resolveChannelFull, normalizeRole };
+export { TOOLS, describeTools, execTool, postStaff, toolsFor, schemaToolsFor, resolveChannelFull, normalizeRole };
