@@ -6,8 +6,32 @@
 // v6 (20 ธ.ค. เย็น): กิจกรรมที่ AI ริเริ่มเองต้องมี "แผน" จดไว้ก่อนเสมอ (owner กำหนด: ทุกอย่างต้องมีแผน)
 import { dc } from "./dc.js";
 import { getConfig, setConfig, audit } from "./db.js";
-import { execTool, toolsFor, describeTools, postStaff } from "./tools.js";
+import { execTool, toolsFor, schemaToolsFor, describeTools, postStaff } from "./tools.js";
 import { recall } from "./memory.js";
+
+// v8.3 จุดฝังสกิลคุณภาพงาน #2 (รายงานรอบ 3 บท 7 — "อย่าถือการเกิดขึ้นว่าเป็นบทพิสูจน์"):
+//   ด่านตรวจผลงาน delegate แบบ deterministic ก่อนปิดงาน — งานที่ถูกมอบ (source=delegate)
+//   ต้องมี "ร่องรอยการลงมือจริง" อย่างน้อยหนึ่งอย่าง คือ (ก) เคยเรียกเครื่องมืออย่างน้อย 1 ครั้ง
+//   หรือ (ข) คำตอบมีตัวเลข/ไอดี/ผลลัพธ์จับต้องได้จากเครื่องมือ หรือ (ค) รายงานว่าทำไม่ได้พร้อมเหตุผล
+//   ไม่ผ่านเกณฑ์ = ไม่ปิดเป็น done ในรอบนี้ ตีกลับให้ทำต่อ 1 รอบ (มีที่นับใน history กันวนไม่รู้จบ)
+//   ด่านนี้เป็นโค้ดล้วน ไม่เผาโควตาโมเดลเพิ่ม
+//   หมายเหตุ: ตาราง agent_tasks ไม่มีคอลัมน์ bounce — นับจาก marker ใน history แทน
+const DELEGATE_EVIDENCE_RE = /#|id\s*=|\d{2,}|https?:\/\/|ผล|ดำเนินการ|สำเร็จ|ไม่สำเร็จ|ล้มเหลว|ทำไม่ได้|เหตุผล|error|โมดูล|ช่อง|ข้อความ|ส่งแล้ว|สร้างแล้ว|แก้ไขแล้ว|บันทึกแล้ว|พบ|ไม่พบ|ได้แก่|ผลลัพธ์/i;
+const DELEGATE_MAX_BOUNCE = 2; // ตีกลับได้สูงสุด 2 ครั้ง (กันโมเดลขี้แพ้วนลูป)
+export const BOUNCE_MARKER = "[ระบบตรวจ:ตีกลับ";
+export function delegateResultGate(task, result, toolCallCount) {
+  if (task.source !== "delegate") return { pass: true };
+  const text = String(result?.text ?? "");
+  const hasToolEvidence = (toolCallCount ?? result?.actions?.length ?? 0) > 0;
+  const hasConcreteEvidence = DELEGATE_EVIDENCE_RE.test(text);
+  const hasFailureReason = /ทำไม่ได้|ล้มเหลว|ไม่สำเร็จ|ไม่มีสิทธิ์|ข้อผิดพลาด|ผิดพลาด|error/i.test(text);
+  if (hasToolEvidence || hasConcreteEvidence || hasFailureReason) return { pass: true };
+  // ไม่มีร่องรอยการลงมือเลย (ตอบหลอกๆ/ว่างเปล่า/NOOP) → ตีกลับให้ทำจริง
+  const hist = Array.isArray(task.history) ? task.history : [];
+  const bounces = hist.filter((h) => String(h.content ?? "").includes(BOUNCE_MARKER)).length;
+  if (bounces >= DELEGATE_MAX_BOUNCE) return { pass: true, warned: true }; // หมดสิทธิ์ตีกลับ → ผ่านแต่กำกับใน result
+  return { pass: false, bounce: bounces + 1 };
+}
 
 const CREATE_COOLDOWN_MS = 45 * 60 * 1000; // สร้างช่อง/event ได้ทุก 45 นาทีต่อตำแหน่ง
 const MIN_EVENT_NAME_LEN = 8;
@@ -205,4 +229,4 @@ export async function guardedExec(env, role, tool, args, opts = {}) {
   }
 }
 
-export { execTool, toolsFor, describeTools, postStaff };
+export { execTool, toolsFor, schemaToolsFor, describeTools, postStaff };
