@@ -69,10 +69,35 @@ async function tick(env, now = Date.now()) {
   // ประมวลผลงาน open (เรียง owner ก่อน — ตอบคนจริงให้เร็วที่สุด)
   // v6: งาน source='meeting' = ที่ประชุมลงมติ (ถามความเห็น 5 ตำแหน่ง) — แยกเส้นทางจากงานสนทนา
   // v7: งาน source='initiative' = งานย่อยจากโครงการที่ kick-off แล้ว (ไหลผ่านเส้นทางเดิม)
+  // v8.3 (แผน P0-4 + P1 รายงานรอบ 3):
+  //   · หยิบ 3 → 6 งาน/รอบ — คิวสะสม (เช่น kick-off โครงการหลายงานย่อย) ไม่ต้องรอหลายรอบ cron
+  //     งบต่องานยัง 60s → สูงสุด 360s จริงๆ มักเร็วกว่านั้น (งานเปล่า/NOOP จบในไม่กี่วินาที)
+  //   · ลำดับคิวใหม่: owner > member > delegate > ack > meeting > initiative > อื่นๆ (hb/daily/colleague)
+  //     เดิม order=source.desc เรียงตามตัวอักษร ทำให้ ack ตกท้ายสุด — งานรับทราบผลของผู้มอบค้าง
+  //     เป็นชั่วโมงทั้งที่ต่อสายงานสำคัญกว่ารอบตรวจ วิธี: ดึงรายกลุ่มตามลำดับ (PostgREST ของ
+  //     โปรเจกต์นี้ไม่รองรับ expression order — ทดสอบจริงแล้ว PGRST100) แล้วต่อคิวเองในโค้ด
   const nowIso = new Date().toISOString();
-  const open = await sb(env, "GET",
-    `agent_tasks?status=eq.open&and=(or(locked_until.is.null,locked_until.lt.${encodeURIComponent(nowIso)}),or(not_before.is.null,not_before.lt.${encodeURIComponent(nowIso)}))&select=id,source&order=source.desc,id.asc&limit=3`
-  ).catch(() => []);
+  const openCond = `status=eq.open&and=(or(locked_until.is.null,locked_until.lt.${encodeURIComponent(nowIso)}),or(not_before.is.null,not_before.lt.${encodeURIComponent(nowIso)}))`;
+  const QUEUE_GROUPS = [
+    ["owner", "member"],   // คนจริงก่อนเสมอ
+    ["delegate", "ack"],   // งานมอบ + รับทราบผล (ต่อสายงานองค์กร)
+    ["meeting", "initiative"],
+  ];
+  const open = [];
+  for (const group of QUEUE_GROUPS) {
+    if (open.length >= 6) break;
+    const rows = (await sb(env, "GET",
+      `agent_tasks?${openCond}&source=in.(${group.join(",")})&select=id,source&order=id.asc&limit=${6 - open.length}`
+    ).catch(() => [])) ?? [];
+    open.push(...rows);
+  }
+  if (open.length < 6) {
+    // กลุ่มท้าย: งานอัตโนมัติ (hb/daily/colleague ฯลฯ) — เติมเท่าที่เหลือ
+    const rest = (await sb(env, "GET",
+      `agent_tasks?${openCond}&source=not.in.(owner,member,delegate,ack,meeting,initiative)&select=id,source&order=id.asc&limit=${6 - open.length}`
+    ).catch(() => [])) ?? [];
+    open.push(...rest);
+  }
   for (const task of open ?? []) {
     if (task.source === "meeting") {
       // ที่ประชุม: ล็อกงานกันซ้ำ แล้วถามความเห็นครบ 5 ตำแหน่ง + ลงมติ + การ์ดผล
