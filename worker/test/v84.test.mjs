@@ -222,3 +222,22 @@ test("v8.4b: actionResultGate — คำตอบที่บอก 'ระบ�
   );
   assert.equal(r.pass, true, "คำตอบซื่อตรงต้องผ่าน");
 });
+
+// ─── v8.4c: หลักการใหม่ "action request ไม่มี tool call = ต้องบอกตรงว่ายังไม่ได้ทำ" (จากงาน #243) ───
+test("v8.4c: actionResultGate — การ์ดโครงการเสมือนแบบงาน #243 จริง (#1 + ลิสต์งาน) ต้องถูกตีกลับ", async () => {
+  const { actionResultGate } = await import("../src/guard.js");
+  const task = { source: "member", goal: "ช่วยเสนอโครงการนำร่องด้วย propose_initiative ชื่อ รายงานสรุปประจำสัปดาห์อัตโนมัติ มีงานย่อย 2 ชิ้น แล้วรายงานผลกลับมาเลย", history: [] };
+  const result = { text: "[โครงการ #1: รายงานสรุปประจำสัปดาห์อัตโนมัติ] เป้าหมาย: พิสูจน์วงจรโครงการครบ\n1) cmo: ตรวจภาพรวมเซิร์ฟเวอร์ด้วย discord_overview แล้วสรุปตัวเลข\n2) coo: ตรวจช่องด้วย discord_list_channels", actions: [] };
+  const r = actionResultGate(task, result, 0);
+  assert.equal(r.pass, false, "ต้องตีกลับ — อ้างผลงานที่ไม่มีอยู่โดยไม่มี tool call และไม่บอกว่ายังไม่ได้ทำ");
+});
+
+test("v8.4c: actionResultGate — คำถาม action request ที่ตอบว่า 'จะทำในรอบถัดไป' = ผ่าน", async () => {
+  const { actionResultGate } = await import("../src/guard.js");
+  const r = actionResultGate(
+    { source: "owner", goal: "มอบงานให้ cto ตรวจระบบ", history: [] },
+    { text: "ระบบเครื่องมือยังใช้ไม่ได้ชั่วคราว ยังไม่ได้มอบงาน — จะลงมือจริงในรอบถัดไปครับ", actions: [] },
+    0,
+  );
+  assert.equal(r.pass, true);
+});
