@@ -327,7 +327,8 @@ async function sendReply(env, task, text) {
 // ───────── จุดเข้า: ล็อกงาน → ทางลัดลบช่อง (v2) → runChat ─────────
 async function processTask(env, taskId, opts) {
   const nowIso = new Date().toISOString();
-  const lockUntil = new Date(Date.now() + 45e3).toISOString();
+  // v9.1 (ปัญหา 2): ล็อคยาวกว่างบ 30 วิ — กัน cron คว้างานเดียวกันในช่วงท้ายงบ (งานซ้อน = ยิงโมเดลสองเท่า)
+  const lockUntil = new Date(Date.now() + (opts.budgetMs ?? 45e3) + 30e3).toISOString();
   const locked = (
     await sb(env, "PATCH", `agent_tasks?id=eq.${taskId}&status=eq.open&or=(locked_until.is.null,locked_until.lt.${encodeURIComponent(nowIso)})`, { locked_until: lockUntil })
   )?.[0];
@@ -417,13 +418,19 @@ async function notifyParent(env, child, body, status) {
     if (child.source === "delegate" && child.requester_role && !child.reply_channel_id && (child.depth ?? 0) <= 3) {
       const dup = (await sb(env, "GET", `agent_tasks?source=eq.ack&status=eq.open&order=id.desc&limit=10&select=goal`).catch(() => [])) ?? [];
       if (!dup.some((r) => String(r.goal ?? "").includes(`(#${child.id})]`))) {
-        await sb(env, "POST", "agent_tasks", {
+        const row = (await sb(env, "POST", "agent_tasks", {
           role: child.requester_role,
           goal: `[ผลงานจาก ${String(child.role).toUpperCase()} ตามงานที่คุณมอบหมาย (#${child.id})] ${answer.slice(0, 1000)}\n(รับทราบผลงานนี้: ถ้างานนี้มาจากคำถามของผู้ใช้ที่ยังรออยู่ ให้สรุปตอบผู้ใช้ต่อ ถ้าเป็นงานภายใน ให้พิจารณาว่าต้องสั่งต่อ/ปิดเรื่อง แล้วตอบสั้นๆ — ห้ามทำซ้ำสิ่งที่เขาทำแล้ว)`,
           source: "ack",
           requester_role: child.role,
           depth: child.depth ?? 1,
-        }, "return=minimal").catch(() => {});
+        }, "return=representation").catch(() => null))?.[0];
+        // v9.1 (ปัญหา 3 ของ owner): งาน ack ประมวลผลทันที — ผู้มอบหมายได้รับรู้ผลงานปั๊บ
+        //   (เดิม source=ack ถูกจัดท้ายคิว cron = รอ 5-15 นาที ทั้งที่เป็นแค่ "รับทราบผล")
+        //   งบ 10 วิ ถ้าโมเดลไม่ว่างค่อยปล่อยให้ cron เก็บตามเดิม — งานไม่หาย
+        if (row?.id) {
+          import("./agent.js").then((m) => m.processTask(env, row.id, { budgetMs: 10e3 })).catch(() => {});
+        }
       }
     }
   } catch (e) {
