@@ -138,9 +138,9 @@ test("my_delegations: แสดงงานค้างและผลงาน�
 });
 
 // ───────── send_owner_card: ส่งหน้าต่างยืนยันจริง ─────────
-test("send_owner_card: สร้างการ์ดรออนุมัติจริง (แก้บัค 'พูดว่าจะส่งแต่ไม่มีอะไรเกิดขึ้น')", async () => {
+test("v9 contact_owner(card=true): สร้างการ์ดรออนุมัติจริง (แทน send_owner_card เดิม)", async () => {
   const m = mock();
-  const out = await execTool(ENV, "cmo", "send_owner_card", { title: "ทดสอบหน้าต่าง", message: "นี่คือการทดสอบระบบจาก CMO" }, { trusted: true, taskId: 1 });
+  const out = await execTool(ENV, "cmo", "contact_owner", { card: true, title: "ทดสอบหน้าต่าง", message: "นี่คือการทดสอบระบบจาก CMO" }, { trusted: true, taskId: 1 });
   const pend = m.calls.pendingRows[0];
   assert.ok(pend, "ต้องสร้างแถว agent_pending");
   assert.equal(pend.role, "cmo");
@@ -152,17 +152,17 @@ test("send_owner_card: สร้างการ์ดรออนุมัติ
   assert.ok(cardPost[1].components.some((row) => row.components.some((c) => /อนุมัติ|ยกเลิก/.test(c.custom_id + c.label))));
 });
 
-test("send_owner_card: งานจากสมาชิก (ไม่ trusted) ใช้ไม่ได้ — สิทธิ์เฉพาะทีมเซิร์ฟเวอร์", async () => {
+test("v9 contact_owner(card=true): งานจากสมาชิก (ไม่ trusted) ใช้ไม่ได้ — สิทธิ์เฉพาะทีมเซิร์ฟเวอร์", async () => {
   const m = mock();
-  const out = await execTool(ENV, "ceo", "send_owner_card", { title: "x", message: "y" }, { trusted: false, taskId: 1 });
+  const out = await execTool(ENV, "ceo", "contact_owner", { card: true, title: "x", message: "y" }, { trusted: false, taskId: 1 });
   assert.match(String(out), /ผิดพลาด|ไม่มีสิทธิ์/);
   assert.equal(m.calls.pendingRows.length, 0);
   // และต้องไม่โผล่ใน toolsFor ของงานสมาชิก
   const names = toolsFor("ceo", { trusted: false }).map(([n]) => n);
-  assert.ok(!names.includes("send_owner_card"), "สมาชิกต้องไม่เห็น send_owner_card");
+  assert.ok(!names.includes("contact_owner"), "สมาชิกต้องไม่เห็น contact_owner");
   assert.ok(!names.includes("my_delegations"), "สมาชิกต้องไม่เห็น my_delegations");
   const trustedNames = toolsFor("ceo", { trusted: true }).map(([n]) => n);
-  assert.ok(trustedNames.includes("send_owner_card"));
+  assert.ok(trustedNames.includes("contact_owner"));
   assert.ok(trustedNames.includes("my_delegations"));
 });
 
