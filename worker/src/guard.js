@@ -116,6 +116,27 @@ async function block(env, role, reason, extra = "") {
   return `🚫 ระบบกันซ้ำ (guardrails) ปฏิเสธการทำรายการนี้: ${reason}${extra ? `\n${extra}` : ""}\nหลักคิด: คุณภาพมาก่อนปริมาณ — ตรวจสอบสิ่งที่มีอยู่ก่อนสร้างใหม่เสมอ ถ้าจำเป็นจริงให้ปรับชื่อ/แนวคิดให้ชัดเจนและแตกต่างอย่างมีเหตุผล แล้วลองอีกครั้ง`;
 }
 
+// ───────── ปิดช่องโหว่: discord_api เลี่ยง guard ได้ (v9, ปัญหา 5 จากการสแกนโครงสร้าง) ─────────
+//   เดิม: guard ตรวจเฉพาะ discord_create_channel/discord_create_event ที่เรียกตรง —
+//   โมเดลเรียก POST /guilds/{id}/channels ผ่าน discord_api แทน = ข้ามด่านตรวจซ้ำ/ชื่อกำกวม/แผนทั้งหมด
+//   หลักการ: กฎความปลอดภัย/คุณภาพอยู่ที่ "action" ไม่ใช่ที่ "ชื่อเครื่องมือ" (mechanism รวมศูนย์)
+async function guardDiscordApi(env, role, args, opts) {
+  const method = String(args?.method ?? "").toUpperCase();
+  const path = String(args?.path ?? "");
+  // สร้างช่องผ่าน discord_api → ใช้ด่านเดียวกับ discord_create_channel
+  if (method === "POST" && /\/guilds\/[^/]+\/channels\/?$/.test(path.split("?")[0])) {
+    const refusal = await guardCreateChannel(env, role, { name: args?.body?.name, topic: args?.body?.topic }, { direct: opts.direct });
+    if (refusal) return refusal;
+  }
+  // สร้างกิจกรรมผ่าน discord_api → ใช้ด่านเดียวกับ discord_create_event
+  if (method === "POST" && /\/guilds\/[^/]+\/scheduled-events\/?$/.test(path.split("?")[0])) {
+    const b = args?.body ?? {};
+    const refusal = await guardCreateEvent(env, role, { name: b.name, description: b.description, start_time: b.scheduled_start_time }, opts);
+    if (refusal) return refusal;
+  }
+  return null;
+}
+
 // ตรวจก่อนสร้างช่อง: ซ้ำ? ถี่เกิน? ชื่อกำกวม?
 async function guardCreateChannel(env, role, args, { direct = false } = {}) {
   const name = String(args?.name ?? "").trim();
@@ -239,6 +260,11 @@ export async function guardedExec(env, role, tool, args, opts = {}) {
     }
     if (tool === "discord_create_event" && !opts.fromQueue) {
       const refusal = await guardCreateEvent(env, role, args, opts);
+      if (refusal) return refusal;
+    }
+    // v9: discord_api ที่แอบทำ action ควบคุม → ด่านเดียวกับเครื่องมือจำเพาะ (กันเลี่ยง guard)
+    if (tool === "discord_api" && !opts.fromQueue) {
+      const refusal = await guardDiscordApi(env, role, args, opts);
       if (refusal) return refusal;
     }
 
