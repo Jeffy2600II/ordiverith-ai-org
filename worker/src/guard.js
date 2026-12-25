@@ -39,13 +39,12 @@ export function delegateResultGate(task, result, toolCallCount) {
 //   ด่านนี้ (โค้ดล้วน) จับเคสที่ชัดเจน: งานสนทนาของ owner/member ที่ "ขอให้ลงมือ" (match action verbs)
 //   แต่จบโดยไม่มี tool call เลย และคำตอบอ้างว่าสำเร็จ → ไม่ปิด ตีกลับให้เส้นทางหลักทำจริงในรอบถัดไป
 //   (เมื่อ Groq กลับมา) — กันผู้ใช้เชื่อคำโกหกของ fallback ต้องเลือก: งานค้างสักครู่ดีกว่าได้คำตอบปลอม
+// v8.4b (จากงานจริง #241+#243): โมเดล fallback ปลอมผลได้หลายรูปแบบ — "อนุมัติแล้ว",
+//   เลขอ้างอิงปลอม (#1234 หรือแม้แต่ #1), หรือ "การ์ดโครงการเสมือน" ทั้งที่ DB ว่างเปล่า
+//   หลักการที่แม่นกว่าการไล่จับวลี: โจทย์เป็น action request + ไม่มี tool call เลย
+//   → คำตอบเดียวที่ยอมรับคือ "ยังไม่ได้ลงมือ + เหตุผล" (honest defer) ที่เหลือคือคำอ้าง ตีกลับ
 const ACTION_REQUEST_RE = /(เสนอโครงการ|สร้างช่อง|สร้างกิจกรรม|สร้างโรล|สร้าง role|มอบงาน|ส่งข้อความ|ประกาศ|แจ้งทีม|จด|บันทึก|สรุปประจำสัปดาห์|รายงานสรุป|ดำเนินการ|ตั้งค่า|เปิดช่อง|ลบช่อง|propose_initiative|delegate|initiative_update|note_write|call_meeting)/i;
-// v8.4b (จากงานจริง #241): คำอ้างสำเร็จกลุ่มใหม่ที่โมเดลปลอม — "อนุมัติแล้ว", "ตั้งค่าแล้ว" และ
-//   "เลขอ้างอิงปลอม" (#1234) — เลขอ้างอิงแบบ #N ต้องมาจากผลเครื่องมือจริงเท่านั้น ถ้าไม่มี tool call
-//   เลยแต่คำตอบมี #N หรืออ้างสำเร็จ = แต่งแน่นอน (เว้นคำตอบที่บอกตรงๆ ว่ายังไม่ได้ทำ/รอบถัดไป)
-const CLAIMED_SUCCESS_RE = /(เสนอแล้ว|สร้างแล้ว|ส่งแล้ว|ดำเนินการแล้ว|ทำแล้ว|เสร็จสิ้นแล้ว|เสร็จเรียบร้อย|ใช้เครื่องมือแล้ว|propose_initiative แล้ว|แจ้งแล้ว|จดแล้ว|บันทึกแล้ว|ตั้งค่าแล้ว|อนุมัติแล้ว|กำหนดแล้ว|เริ่มต้นแล้ว|kick.?off แล้ว)/i;
-const FAKE_REF_RE = /#\d{2,}|\b\d{3,4}-\d\b/i; // "#1234" หรือ "1234-1" — ต้องมาจากเครื่องมือเท่านั้น
-const HONEST_DEFER_RE = /(ยังไม่ได้|ไม่ได้ลงมือ|ยังไม่ได้ลงมือ|ยังไม่ได้ทำ|ยังไม่ได้ปฏิบัติ|รอบถัดไป|ยังใช้ไม่ได้|ไม่สามารถ|ชั่วคราว|ยังไม่สำเร็จ)/i;
+const HONEST_DEFER_RE = /(ยังไม่ได้|ไม่ได้ลงมือ|ยังไม่ได้ลงมือ|ยังไม่ได้ทำ|ยังไม่ได้ปฏิบัติ|รอบถัดไป|ยังใช้ไม่ได้|ไม่สามารถ|ชั่วคราว|ยังไม่สำเร็จ|ขออภัย|ต้องขออนุญาต)/i;
 export function actionResultGate(task, result, toolCallCount) {
   // ใช้กับงานสนทนาของคนจริงเท่านั้น (delegate มีด่านของตัวเองแล้ว)
   if (task.source !== "owner" && task.source !== "member") return { pass: true };
@@ -53,10 +52,10 @@ export function actionResultGate(task, result, toolCallCount) {
   if (!ACTION_REQUEST_RE.test(String(task.goal ?? ""))) return { pass: true };
   const hasToolEvidence = (toolCallCount ?? result?.actions?.length ?? 0) > 0;
   if (hasToolEvidence) return { pass: true };
-  // คำตอบที่บอกตรงๆ ว่ายังไม่ได้ลงมือ = ซื่อตรง ผ่านเสมอ (นี่คือพฤติกรรมที่เราต้องการจาก fallback)
+  // ลงมือจริงแล้ว (มี tool call) หรือบอกตรงๆ ว่ายังไม่ได้ลงมือ = ยอมรับได้
   if (HONEST_DEFER_RE.test(text)) return { pass: true };
-  // ไม่มี tool call เลย + อ้างว่าสำเร็จ (หรือมีเลขอ้างอิงปลอม) = อันตราย → ตีกลับ 1 รอบ (สูงสุด 1)
-  if (!CLAIMED_SUCCESS_RE.test(text) && !FAKE_REF_RE.test(text)) return { pass: true };
+  // action request แต่ไม่มี tool call และไม่บอกว่าทำไม่ได้ = คำตอบไม่ตรงโจทย์ (อ้างผลลัพธ์ที่ไม่มีอยู่)
+  // → ตีกลับ 1 รอบให้เส้นทางหลักทำจริง (งานสนทนาห้ามค้างนาน — สูงสุด 1 ครั้ง)
   const hist = Array.isArray(task.history) ? task.history : [];
   const bounces = hist.filter((h) => String(h.content ?? "").includes(BOUNCE_MARKER)).length;
   if (bounces >= 1) return { pass: true, warned: true };
