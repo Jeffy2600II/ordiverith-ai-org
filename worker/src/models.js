@@ -541,15 +541,26 @@ async function groqProbe(env) {
   const model = "openai/gpt-oss-120b";
   const keys = [env.GROQ_API_KEY, env.GROQ_API_KEY_2].filter(Boolean);
   if (!keys.length) return { error: "ไม่มี GROQ key" };
-  // ใช้คีย์แรกที่ยังไม่โดนปฏิเสธ: ยิง preflight สั้นๆ ก่อน — คีย์ไหนตอบ != 403 ใช้คีย์นั้นทั้งชุด
-  //   (403 ชั่วคราวของ Groq เกิดกับคีย์เดียวไม่ซ้ำกันทุกครั้ง — ต้องกันเคสนี้ไม่ให้ probe ตายทั้งชุด)
+  // ใช้คีย์แรกที่ยังไม่โดนปฏิเสธ: ยิง preflight ก่อน — คีย์ไหนตอบ != 403 ใช้คีย์นั้นทั้งชุด
+  //   (พบจากการทดลองจริง 25 ธ.ค.: preflight แบบ minuscule [max_completion_tokens:5 + ไม่มี system] โดน Groq
+  //    ตอบ 403 ทุกครั้ง ขณะที่คำขอปกติของ toolChat ผ่านในเวลาเดียวกัน — สันนิษฐานว่าโดนจัดเป็นคำขอผิดปกติ
+  //    แก้: ใช้ payload รูปแบบเดียวกับระบบจริง [มี system + max_completion_tokens ปกติ])
   let key = keys[0], keyId = "k1", preflight = null;
   for (let i = 0; i < keys.length; i++) {
     const pf = await withTimeout(fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
       headers: { "Authorization": `Bearer ${keys[i]}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model, messages: [{ role: "user", content: "ping" }], max_completion_tokens: 5, reasoning_effort: "low" }),
-    }), 15e3);
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: "system", content: "คุณคือผู้ช่วยตรวจสอบระบบ ตอบสั้นๆ" },
+          { role: "user", content: "ping" },
+        ],
+        temperature: 0.3,
+        max_completion_tokens: 200,
+        reasoning_effort: "low",
+      }),
+    }), 20e3);
     preflight = { key: "k" + (i + 1), status: pf.status };
     if (pf.status !== 403 && pf.status !== 401) { key = keys[i]; keyId = "k" + (i + 1); break; }
     key = keys[i + 1]; keyId = "k" + (i + 2);
