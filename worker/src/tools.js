@@ -583,14 +583,22 @@ ${String(r.text ?? "").slice(0, 900)}`;
       const recent = (await sb(env, "GET", `agent_tasks?source=eq.colleague&requester_role=eq.${ctx.role}&created_at=gte.${since}&select=id`).catch(() => [])) ?? [];
       if (recent.length >= 6) throw new Error(`คุณส่งข้อความข้ามฝ่ายไปแล้ว ${recent.length} ข้อความในชั่วโมงนี้ (เกินโควตา 6) — รวบรวมเรื่องที่จะสื่อสารแล้วส่งครั้งเดียว หรือรอสักครู่`);
       const msg = String(needArg(a, "message")).slice(0, 1200);
-      await sb(env, "POST", "agent_tasks", {
+      const row = await sb(env, "POST", "agent_tasks", {
         role: to,
         goal: `[ข้อความจาก ${String(ctx.role).toUpperCase()}] ${msg}\n(อ่านแล้วตอบรับสั้นๆ ว่าได้รับและจะทำอะไรต่อ — ถ้าเป็นแค่ข้อมูลประกอบและไม่มีอะไรต้องทำ ให้จดจำสิ่งที่เกี่ยวข้องกับงานของคุณแล้วตอบสั้นๆ ว่า NOOP)`,
         source: "colleague",
         requester_role: ctx.role,
         depth: 1,
       });
-      return `ส่งข้อความถึง ${to.toUpperCase()} แล้ว (เขาจะได้รับในรอบถัดไป ไม่บล็อกงานที่คุณกำลังทำ)`;
+      const id = row?.[0]?.id;
+      // v9.1 (ปัญหา 3 ของ owner): ประมวลผลทันที — เพื่อนร่วมทีม "รับข้อความปุ๊บ ตอบปั๊บ" เหมือนคนส่งข้อความหากัน
+      //   (เดิมรอ cron รอบถัดไป = 5-15 นาที ทั้งที่ delegate ทำทันทีอยู่แล้ว)
+      //   งบ 10 วิ ไม่แย่งงบงานแม่ — ถ้าโมเดลไม่ว่าง/ล้ม ค่อยปล่อยให้ cron เก็บต่อตามเดิม
+      const r = await runTaskNow(env, id, { budgetMs: 10e3 }).catch((e) => ({ done: false, error: e.message }));
+      if (r?.done && r.text) {
+        return `ส่งข้อความถึง ${to.toUpperCase()} แล้ว — เขาตอบกลับทันที:\n${String(r.text).slice(0, 700)}`;
+      }
+      return `ส่งข้อความถึง ${to.toUpperCase()} แล้ว (งาน #${id}) — เขากำลังรับข้อความ ถ้าช่วงนั้นโมเดลไม่ว่างระบบจะส่งต่อให้เองในรอบถัดไป (ไม่บล็อกงานที่คุณกำลังทำ)`;
     },
   },
   ask_colleague: {
@@ -616,7 +624,16 @@ ${String(r.text ?? "").slice(0, 900)}`;
         requester_role: ctx.role,
         depth: depth + 1,
       }))?.[0];
-      return `ส่งคำถามแล้ว ถึง ${to.toUpperCase()} (#${row?.id}) — ระบบจะพักงานนี้และกลับมาทำต่อพร้อมคำตอบ`;
+      const id = row?.id;
+      // v9.1 (ปัญหา 3 ของ owner): ถามแล้วได้คำตอบทันทีในรอบเดียว — เหมือนคนส่งข้อความหา AI
+      //   เดิม: สร้างงานแล้วรอ cron รอบถัดไป (5-15 นาที) ทั้งที่วงจร waiting ใน agent.js
+      //   ออกแบบมารองรับการตอบกลับทันทีอยู่แล้ว (ดู waiting loop)
+      //   งบ 15 วิ — ถ้าเพื่อนยังไม่ตอบในงบ ระบบพักงานแล้ว cron เก็บต่อตามกลไกเดิม (ไม่หาย)
+      const r = await runTaskNow(env, id, { budgetMs: 15e3 }).catch((e) => ({ done: false, error: e.message }));
+      if (r?.done && r.text) {
+        return `คำตอบจาก ${to.toUpperCase()} (ตอบคำถามของคุณ): ${String(r.text).slice(0, 1100)}`;
+      }
+      return `ส่งคำถามแล้ว ถึง ${to.toUpperCase()} (#${id}) — เขากำลังคิด ถ้ารอบนี้โมเดลไม่ว่าง ระบบจะกลับมาทำต่อพร้อมคำตอบของเขาเอง (งานไม่หาย)`;
     },
   },
   // v9 (ปัญหา 3): ลบ report_to_ceo + submit_request ออก — เส้นทางซ้ำกับ message_colleague/delegate
