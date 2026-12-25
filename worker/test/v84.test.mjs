@@ -159,3 +159,47 @@ test("v8.4: /internal/cache-probe อยู่หลัง internal-secret เ�
   assert.ok(iGate > 0 && iSecret > iGate, "route ต้องอยู่หลังด่านตรวจ x-internal-secret (ใน handleInternal)");
   assert.ok(src.includes("groqProbe(env)"), "ต้องเรียก groqProbe");
 });
+
+// ─── v8.4 จุดฝังสกิล #3: actionResultGate (จากบั๊กจริงงาน #240) ───
+test("v8.4: actionResultGate — งาน owner ขอให้เสนอโครงการ + fallback อ้างว่า 'เสนอแล้ว' โดยไม่มี tool call = ตีกลับ", async () => {
+  const { actionResultGate } = await import("../src/guard.js");
+  const task = { source: "owner", goal: "ช่วยเสนอโครงการรายงานสรุปประจำสัปดาห์ด้วย", history: [] };
+  const result = { text: "โครงการ \"รายงานสรุปประจำสัปดาห์\" เสนอแล้ว\nสมาชิก 1000 คน เสร็จสิ้นแล้ว", actions: [] };
+  const r = actionResultGate(task, result, 0);
+  assert.equal(r.pass, false, "ต้องตีกลับ (อ้างสำเร็จโดยไม่ได้ลงมือ)");
+  assert.equal(r.bounce, 1);
+});
+
+test("v8.4: actionResultGate — มี tool call จริง = ผ่าน (แม้คำตอบจะอ้างสำเร็จ)", async () => {
+  const { actionResultGate } = await import("../src/guard.js");
+  const r = actionResultGate({ source: "owner", goal: "เสนอโครงการ X", history: [] }, { text: "เสนอแล้ว #12", actions: ["propose_initiative"] }, 1);
+  assert.equal(r.pass, true);
+});
+
+test("v8.4: actionResultGate — ไม่มี tool call แต่บอกตรงๆ ว่ายังไม่ได้ทำ = ผ่าน (ซื่อตรงไม่ใช่โกหก)", async () => {
+  const { actionResultGate } = await import("../src/guard.js");
+  const r = actionResultGate({ source: "owner", goal: "เสนอโครงการ X", history: [] }, { text: "ยังไม่ได้เสนอนะครับ เครื่องมือยังใช้ไม่ได้ ระบบจะลงมือรอบถัดไป", actions: [] }, 0);
+  assert.equal(r.pass, true, "คำตอบที่บอกตรงๆ ต้องผ่าน");
+});
+
+test("v8.4: actionResultGate — คำถามทั่วไปที่ไม่ได้ขอลงมือ ไม่ถูกด่านนี้เลย", async () => {
+  const { actionResultGate } = await import("../src/guard.js");
+  const r = actionResultGate({ source: "owner", goal: "สรุปแผนกลยุทธ์ปีหน้าคร่าวๆ", history: [] }, { text: "แผนคือ... (คำตอบยาว)", actions: [] }, 0);
+  assert.equal(r.pass, true, "งานไม่ใช่ action request ต้องผ่าน");
+});
+
+test("v8.4: actionResultGate — ตีกลับได้สูงสุด 1 ครั้งสำหรับงานสนทนา (ครั้งที่ 2 ปล่อยผ่าน)", async () => {
+  const { actionResultGate, BOUNCE_MARKER } = await import("../src/guard.js");
+  const hist = [{ role: "user", content: `${BOUNCE_MARKER} ครั้งที่ 1] ...` }];
+  const r = actionResultGate({ source: "owner", goal: "เสนอโครงการ X", history: hist }, { text: "เสนอแล้วนะ", actions: [] }, 0);
+  assert.equal(r.pass, true, "หมดสิทธิ์ตีกลับ → ผ่าน");
+  assert.equal(r.warned, true, "ต้องติดแฟล็ก warned");
+});
+
+test("v8.4: fallback prompt บังคับให้บอกตรงๆ ว่ายังไม่ได้ลงมือ (แก้บั๊กงาน #240)", async () => {
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../src/agent.js", import.meta.url), "utf8");
+  assert.ok(src.includes("ห้ามอ้างว่าทำสำเร็จ/สร้าง/ส่ง/เรียกเครื่องมือแล้ว"), "fallback prompt ต้องห้ามอ้างความสำเร็จ");
+  assert.ok(src.includes("คำสั่งนั้นยังไม่ได้ถูกปฏิบัติ"), "ต้องสั่งให้บอกผู้ใช้ว่ายังไม่ได้ปฏิบัติ");
+  assert.ok(src.includes("actionResultGate"), "ด่านใหม่ต้องถูกเรียกใน processTask");
+});
