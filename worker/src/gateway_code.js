@@ -105,6 +105,32 @@ function connect() {
   });
 }
 
+// v9.1: ดึงข้อความล่าสุดของช่อง (ก่อนข้อความปัจจุบัน) ส่งเป็นบริบทบทสนทนา
+//   format: [{t: "ข้อความ", b: true เมื่อเป็นบอท, u: "ชื่อผู้ส่ง"}] — เหมือนที่ /internal/task รองรับอยู่แล้ว
+async function fetchChannelContext(auth, channelId, beforeId) {
+  try {
+    const r = await fetch("https://discord.com/api/v10/channels/" + channelId + "/messages?limit=8" + (beforeId ? "&before=" + beforeId : ""), {
+      headers: { Authorization: auth },
+    });
+    if (!r.ok) return [];
+    const msgs = await r.json();
+    // เรียงเก่า→ใหม่ กรองข้อความเปล่า ตัดยาว และแปลง <@id> เป็นชื่ออ่านได้
+    const ctx = [];
+    for (const mm of msgs.slice().reverse()) {
+      if (!mm.content || !mm.content.trim()) continue;
+      const author = mm.author?.bot
+        ? (mm.author.username || "บอท")
+        : (mm.author?.global_name || mm.author?.username || "สมาชิก");
+      let text = mm.content.replace(/<@!?(\d+)>/g, (all, id) => (id === BOOT.app_id ? "@ทีมAI" : "@สมาชิก")).slice(0, 300);
+      ctx.push({ t: text, b: !!mm.author?.bot, u: author.slice(0, 40) });
+    }
+    return ctx;
+  } catch (e) {
+    console.error("[gateway] channel context failed:", e.message);
+    return [];
+  }
+}
+
 async function onMessage(msg) {
   if (msg.author?.bot) return;
   // ตื่นเมื่อบอทถูก mention จริง ๆ เท่านั้น (@บอท / @everyone / @here)
@@ -128,13 +154,19 @@ async function onMessage(msg) {
   const m = clean.match(/^(ceo|coo|cto|cmo|chro)\b/i);
   if (m) role = m[1].toLowerCase();
 
+  // v9.1 (ปัญหา 1 ของ owner): ส่งข้อมูลผู้ใช้ครบถ้วนให้ AI — เดิมส่งแค่ user_id ตัวเลขดิบ
+  //   ทำให้โมเดลเห็น <@123456> ที่แกะไม่ได้ ไม่รู้คุยกับใคร อยู่ช่องอะไร
+  //   ตอนนี้ส่ง: ชื่อแสดงผล + username + ชื่อช่อง + ประวัติข้อความล่าสุดของช่อง (บริบทบทสนทนา)
   try {
     const out = await callWorker("/internal/task", {
       role,
       question: clean.replace(/^(ceo|coo|cto|cmo|chro)\b\s*/i, ""),
       user_id: msg.author.id,
+      username: msg.author.global_name || msg.author.username || "",
       channel_id: msg.channel_id,
+      channel_name: msg.channel_name || "",
       message_id: msg.id,
+      channel_context: await fetchChannelContext(auth, msg.channel_id, msg.id),
     });
     if (out.text) {
       await fetch("https://discord.com/api/v10/channels/" + msg.channel_id + "/messages", {
