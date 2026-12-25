@@ -7,7 +7,7 @@
 //   · แดชบอร์ดเว็บพื้นฐาน (GET /) — ดูสถานะ AI ทำงานไหม ทำอะไร ตามที่ owner สั่ง
 //   · คำสั่ง /meetings — ดูผลที่ประชุมล่าสุด · v7: /initiatives — ดูโครงการบริษัทขับเคลื่อนตัวเอง
 import { verifyDiscordSignature } from "./verify.js";
-import { selfTest } from "./models.js";
+import { selfTest, groqProbe } from "./models.js";
 import { resolveRole } from "./prompts.js";
 import { editOriginal } from "./discord.js";
 import { sb, getConfig } from "./db.js";
@@ -42,6 +42,13 @@ async function handleInternal(request, env, ctx, url) {
 
   if (url.pathname === "/gateway.js") {
     return new Response(GATEWAY_CODE, { headers: { "Content-Type": "application/javascript; charset=utf-8" } });
+  }
+
+  // v8.4 (แผนรอบ 5): probe พิสูจน์แคช Groq แบบแยกตัวแปร — ดู models.js groqProbe
+  //   ปลอดภัยเพราะผูก x-internal-secret เหมือน endpoint อื่น + ไม่แตะ Discord/DB อะไรนอกจาก audit
+  if (url.pathname === "/internal/cache-probe") {
+    const out = await groqProbe(env).catch((e) => ({ error: String(e.message).slice(0, 300) }));
+    return Response.json(out);
   }
 
   if (url.pathname === "/internal/task") {
