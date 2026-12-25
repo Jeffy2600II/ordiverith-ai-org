@@ -44,7 +44,8 @@ test("v8.3: เครื่องมือ extended ยังรันได้�
 test("v8.3: cto ยังเห็น cf_get/db_select/propose_improvement ใน core (เครื่องมือเฉพาะที่ไม่มีตัวแทน)", async () => {
   const { schemaToolsFor } = await import("../src/tools.js");
   const core = schemaToolsFor("cto", { trusted: true }).map(([n]) => n);
-  for (const must of ["cf_get", "db_select", "propose_improvement"]) assert.ok(core.includes(must), `cto ต้องเห็น ${must}`);
+  for (const must of ["cf_get", "db_select"]) assert.ok(core.includes(must), `cto ต้องเห็น ${must}`);
+  // v9: propose_improvement ออกจาก core (usage ต่ำ — ยังรันผ่าน execTool ได้; แจ้งปัญหาระบบ = note_write/contact_owner)
   // แต่ cf_write (เสี่ยงสูง แทบไม่ใช้) ถูกซ่อน
   assert.ok(!core.includes("cf_write"), "cf_write ต้องถูกซ่อนจาก schema (ยังรันได้ผ่าน execTool)");
 });
@@ -103,9 +104,9 @@ test("v8.3: CHAT_RULES มีกติกาผลงานมอบ 3 ส่ว
   const m = src.match(/const CHAT_RULES = `([\s\S]*?)`;/);
   assert.ok(m, "ต้องมี CHAT_RULES");
   const rules = m[1];
-  for (const kw of ["ลงมืออะไรแล้ว", "หลักฐานที่เห็นจากผลเครื่องมือ", "ข้อสันนิษฐาน"]) {
-    assert.ok(rules.includes(kw), `CHAT_RULES ต้องมี '${kw}'`);
-  }
+  assert.ok(rules.includes("ลงมืออะไรแล้ว"), "CHAT_RULES ต้องมี 'ลงมืออะไรแล้ว'");
+  assert.ok(/หลักฐาน(ที่เห็น)?จากผลเครื่องมือ/.test(rules), "CHAT_RULES ต้องมีกติกาหลักฐานจากเครื่องมือ");
+  assert.ok(rules.includes("ข้อสันนิษฐาน"), "CHAT_RULES ต้องมี 'ข้อสันนิษฐาน'");
   // กติกาซ้ำถูกย่อแล้ว (P0-3): ไม่เหลือข้อยาวเดิม
   assert.ok(!rules.includes("ทั้ง 5 ตำแหน่งจะแสดงความเห็นและลงมติเสียงข้างมาก ไม่ใช่ CEO ตัดสินคนเดียว"), "บรรทัดซ้ำกับ COMMON ต้องถูกย่อ");
 });
