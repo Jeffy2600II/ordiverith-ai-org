@@ -65,12 +65,20 @@ async function handleInternal(request, env, ctx, url) {
           .slice(-12)
           .map((m) => ({
             role: m.b ? "assistant" : "user",
-            content: `${m.b ? "[ข้อความก่อนหน้าของทีม AI]" : `[ข้อความก่อนหน้าจาก ${String(m.u ?? "ผู้ใช้").slice(0, 32)}]`} ${String(m.t).slice(0, 400)}`,
+            content: `${m.b ? `[ข้อความก่อนหน้าของทีม AI${m.u ? ` (${String(m.u).slice(0, 32)})` : ""}]` : `[ข้อความก่อนหน้าจาก ${String(m.u ?? "ผู้ใช้").slice(0, 32)}]`} ${String(m.t).slice(0, 400)}`,
           }))
       : [];
+    // v9.1 (ปัญหา 1 ของ owner): ส่งตัวตนผู้ถามครบถ้วน — ชื่อแสดงผล + ชื่อช่อง ไม่ใช่แค่ ID ตัวเลข
+    //   โมเดลจึงรู้ว่ากำลังคุยกับใคร (เรียกชื่อได้ จำสมาชิกได้) และอยู่ช่องบริบทอะไร
+    const displayName = String(body.username ?? "").slice(0, 48).trim();
+    const channelName = String(body.channel_name ?? "").slice(0, 64).trim();
+    const who = isOwner
+      ? `เจ้าของเซิร์ฟเวอร์${displayName ? ` (${displayName})` : ""}`
+      : `สมาชิก ${displayName || `<@${body.user_id}>`}${body.user_id ? ` [ID ${body.user_id}]` : ""}`;
+    const where = channelName ? ` ในช่อง #${channelName}` : "";
     const goalText = isOwner
       ? String(body.question ?? "").slice(0, 1500)
-      : `[สมาชิก <@${body.user_id}>${body.username ? ` (${String(body.username).slice(0, 32)})` : ""} ถาม] ${String(body.question ?? "").slice(0, 1400)}`;
+      : `[${who} ถาม${where}] ${String(body.question ?? "").slice(0, 1400)}`;
 
     const created = await sb(env, "POST", "agent_tasks", {
       role,
