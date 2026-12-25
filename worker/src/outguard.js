@@ -25,7 +25,7 @@ const TOOL_TH = {
   cf_get: "อ่านข้อมูล Cloudflare",
   db_select: "อ่านฐานข้อมูล",
   notify_staff: "โพสต์ข้อความช่อง staff",
-  send_owner_card: "ส่งหน้าต่างยืนยันถึง owner",
+  contact_owner: "ติดต่อเจ้าของเซิร์ฟเวอร์",
   dm_user: "ส่งข้อความส่วนตัว (DM)",
   discord_api: "เรียก Discord API โดยตรง",
   delegate: "มอบงานให้เพื่อนร่วมทีม",
