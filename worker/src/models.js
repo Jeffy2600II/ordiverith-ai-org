@@ -542,9 +542,17 @@ async function groqProbe(env) {
   const keys = [env.GROQ_API_KEY, env.GROQ_API_KEY_2].filter(Boolean);
   if (!keys.length) return { error: "ไม่มี GROQ key" };
   // ใช้คีย์แรกที่ยังไม่โดนปฏิเสธ: ยิง preflight ก่อน — คีย์ไหนตอบ != 403 ใช้คีย์นั้นทั้งชุด
-  //   (พบจากการทดลองจริง 25 ธ.ค.: preflight แบบ minuscule [max_completion_tokens:5 + ไม่มี system] โดน Groq
-  //    ตอบ 403 ทุกครั้ง ขณะที่คำขอปกติของ toolChat ผ่านในเวลาเดียวกัน — สันนิษฐานว่าโดนจัดเป็นคำขอผิดปกติ
-  //    แก้: ใช้ payload รูปแบบเดียวกับระบบจริง [มี system + max_completion_tokens ปกติ])
+  //   (พบจากการทดลองจริง 25 ธ.ค. 03:00: preflight แบบไม่มี tools โดน 403 ทุกครั้ง ขณะที่คำขอของ
+  //    toolChat ที่มี tools+tool_choice ผ่านในเวลาเดียวกัน — คีย์คู่นี้ถูกจำกัดให้ใช้เฉพาะ tool-calling
+  //    แก้: preflight ต้องเลียนแบบ toolChat เป๊ะ: มี system + tools + tool_choice + parallel_tool_calls)
+  const pfTool = [{
+    type: "function",
+    function: {
+      name: "probe_ping",
+      description: "ทดสอบการเรียกเครื่องมือ",
+      parameters: { type: "object", properties: { msg: { type: "string", description: "ข้อความ" } }, required: ["msg"] },
+    },
+  }];
   let key = keys[0], keyId = "k1", preflight = null;
   for (let i = 0; i < keys.length; i++) {
     const pf = await withTimeout(fetch("https://api.groq.com/openai/v1/chat/completions", {
@@ -556,6 +564,9 @@ async function groqProbe(env) {
           { role: "system", content: "คุณคือผู้ช่วยตรวจสอบระบบ ตอบสั้นๆ" },
           { role: "user", content: "ping" },
         ],
+        tools: pfTool,
+        tool_choice: "auto",
+        parallel_tool_calls: true,
         temperature: 0.3,
         max_completion_tokens: 200,
         reasoning_effort: "low",
