@@ -539,8 +539,22 @@ async function toolChat(env, { system, messages, tools, maxTokens = 2000 }) {
 // ─────────────────────────────────────────────────────────────────────────────
 async function groqProbe(env) {
   const model = "openai/gpt-oss-120b";
-  const key = env.GROQ_API_KEY || env.GROQ_API_KEY_2;
-  if (!key) return { error: "ไม่มี GROQ key" };
+  const keys = [env.GROQ_API_KEY, env.GROQ_API_KEY_2].filter(Boolean);
+  if (!keys.length) return { error: "ไม่มี GROQ key" };
+  // ใช้คีย์แรกที่ยังไม่โดนปฏิเสธ: ยิง preflight สั้นๆ ก่อน — คีย์ไหนตอบ != 403 ใช้คีย์นั้นทั้งชุด
+  //   (403 ชั่วคราวของ Groq เกิดกับคีย์เดียวไม่ซ้ำกันทุกครั้ง — ต้องกันเคสนี้ไม่ให้ probe ตายทั้งชุด)
+  let key = keys[0], keyId = "k1", preflight = null;
+  for (let i = 0; i < keys.length; i++) {
+    const pf = await withTimeout(fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${keys[i]}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model, messages: [{ role: "user", content: "ping" }], max_completion_tokens: 5, reasoning_effort: "low" }),
+    }), 15e3);
+    preflight = { key: "k" + (i + 1), status: pf.status };
+    if (pf.status !== 403 && pf.status !== 401) { key = keys[i]; keyId = "k" + (i + 1); break; }
+    key = keys[i + 1]; keyId = "k" + (i + 2);
+  }
+  if (!key) return { error: "ทุกคีย์โดนปฏิเสธ (403/401)", preflight };
 
   // prefix ยาวกว่าเกณฑ์สูงสุด 1,024 token แน่นอน — ประมาณ ~1,400 token (ไทย ~3.2 chars/tok)
   const longSystem = "คุณคือผู้ช่วยทดสอบแคชของระบบ ORDIVERITH " + ("โปรดจำข้อความอ้างอิงนี้ไว้ใช้ตลอดทั้งบทสนทนา: รหัสอ้างอิงคือ ORD-CACHE-2026-PROBE และค่าเซตนี้ต้องถูกใช้ซ้ำในทุกคำตอบเพื่อความสม่ำเสมอของผลทดสอบ ").repeat(10);
@@ -567,7 +581,7 @@ async function groqProbe(env) {
     { name: "C2_short_notools", system: shortSystem, tools: null, waitMs: 2000 },
   ];
 
-  const out = { model, keyId: "k1", shots: [], note: "A/B ต่างกันที่ tools เท่านั้น; ทุกคู่ prefix เหมือนเป๊ะ; C คือกลุ่มควบคุม (ควร cached=0)" };
+  const out = { model, keyId, preflight, shots: [], note: "A/B ต่างกันที่ tools เท่านั้น; ทุกคู่ prefix เหมือนเป๊ะ; C คือกลุ่มควบคุม (ควร cached=0)" };
   for (const s of shots) {
     const payload = {
       model,
