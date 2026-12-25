@@ -9,6 +9,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # v8.4: รันชุดทดสอบทั้งหมดก่อน deploy เสมอ — deploy ที่ทำให้ production พังต้องตายที่ CI ไม่ใช่บนเวิร์กเกอร์จริง
+      #   (เดิม deploy ทันทีที่ push แตะ worker/** — คุณภาพพึ่งวินัยผู้พัฒนาเพียงอย่างเดียว)
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Run worker test suite
+        working-directory: worker
+        run: |
+          npm install --no-audit --no-fund
+          npm test
       - uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
