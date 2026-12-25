@@ -33,6 +33,29 @@ export function delegateResultGate(task, result, toolCallCount) {
   return { pass: false, bounce: bounces + 1 };
 }
 
+// v8.4 จุดฝังสกิล #3 (จากบั๊กจริงงาน #240, 25 ธ.ค.): ด่านตรวจ "อ้างความสำเร็จโดยไม่ได้ลงมือ"
+//   เหตุการณ์: Groq 403 ทั้งคู่ → งานตกไป fallback ไม่มี tool-calling → โมเดลแต่งคำตอบว่า
+//   "เสนอโครงการแล้ว + สรุปสถิติเซิร์ฟเวอร์" ทั้งที่ initiative ไม่ถูกสร้างใน DB เลย
+//   ด่านนี้ (โค้ดล้วน) จับเคสที่ชัดเจน: งานสนทนาของ owner/member ที่ "ขอให้ลงมือ" (match action verbs)
+//   แต่จบโดยไม่มี tool call เลย และคำตอบอ้างว่าสำเร็จ → ไม่ปิด ตีกลับให้เส้นทางหลักทำจริงในรอบถัดไป
+//   (เมื่อ Groq กลับมา) — กันผู้ใช้เชื่อคำโกหกของ fallback ต้องเลือก: งานค้างสักครู่ดีกว่าได้คำตอบปลอม
+const ACTION_REQUEST_RE = /(เสนอโครงการ|สร้างช่อง|สร้างกิจกรรม|สร้างโรล|สร้าง role|มอบงาน|ส่งข้อความ|ประกาศ|แจ้งทีม|จด|บันทึก|สรุปประจำสัปดาห์|รายงานสรุป|ดำเนินการ|ตั้งค่า|เปิดช่อง|ลบช่อง)/i;
+const CLAIMED_SUCCESS_RE = /(เสนอแล้ว|สร้างแล้ว|ส่งแล้ว|ดำเนินการแล้ว|ทำแล้ว|เสร็จสิ้นแล้ว|เสร็จเรียบร้อย|ใช้เครื่องมือแล้ว|propose_initiative แล้ว|แจ้งแล้ว|จดแล้ว|บันทึกแล้ว|ตั้งค่าแล้ว)/i;
+export function actionResultGate(task, result, toolCallCount) {
+  // ใช้กับงานสนทนาของคนจริงเท่านั้น (delegate มีด่านของตัวเองแล้ว)
+  if (task.source !== "owner" && task.source !== "member") return { pass: true };
+  const text = String(result?.text ?? "");
+  if (!ACTION_REQUEST_RE.test(String(task.goal ?? ""))) return { pass: true };
+  const hasToolEvidence = (toolCallCount ?? result?.actions?.length ?? 0) > 0;
+  if (hasToolEvidence) return { pass: true };
+  // ไม่มี tool call เลย + อ้างว่าสำเร็จ = อันตราย (ผู้ใช้จะเชื่อ) → ตีกลับ 1 รอบ (สูงสุด 1 — งานสนทนาห้ามค้างนาน)
+  if (!CLAIMED_SUCCESS_RE.test(text)) return { pass: true };
+  const hist = Array.isArray(task.history) ? task.history : [];
+  const bounces = hist.filter((h) => String(h.content ?? "").includes(BOUNCE_MARKER)).length;
+  if (bounces >= 1) return { pass: true, warned: true };
+  return { pass: false, bounce: bounces + 1 };
+}
+
 const CREATE_COOLDOWN_MS = 45 * 60 * 1000; // สร้างช่อง/event ได้ทุก 45 นาทีต่อตำแหน่ง
 const MIN_EVENT_NAME_LEN = 8;
 const LAZY_NAME = /อีเวนต์ใหม่|อีเว้นท์ใหม่|event\s*(ใหม่|new)|new\s*event|กิจกรรมใหม่|ช่องใหม่|ทดสอบ|test|ชั่วคราว|temp|draft/i;
