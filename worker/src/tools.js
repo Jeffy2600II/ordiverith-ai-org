@@ -424,32 +424,31 @@ const TOOLS = {
       return "โพสต์แล้ว";
     },
   },
-  notify_owner: {
+  // v9 (ปัญหา 3 ของ owner — ความสามารถทับซ้อน): รวมช่องทางติดต่อ owner เป็นเครื่องมือเดียว
+  //   แทน notify_owner + send_owner_card ที่ทำหน้าที่ซ้อนกัน (การ์ด/ไม่มีปุ่ม) —
+  //   ให้ถามให้ชัดว่าต้องการแบบไหน: card=true = หน้าต่างมีปุ่มให้ owner กด | card=false = ข้อความ DM ธรรมดา
+  //   หลักการ (จาก usage จริง 18-25 ธ.ค.): เครื่องมือควรต่างกันที่ "ความหมาย" ไม่ใช่ที่ "รูปแบบการ์ด"
+  contact_owner: {
     risk: "low", roles: ROLES,
-    desc: "ส่งข้อความส่วนตัวถึงเจ้าของเซิร์ฟเวอร์ — ใช้เฉพาะแจ้งข้อมูลสำคัญที่ต้องเห็นทันที (ภาษาไทยเท่านั้น) · ห้ามใช้ขออนุมัติงานเสี่ยงสูง เพราะระบบส่งหน้าต่างยืนยันให้ owner เองอยู่แล้ว",
-    args: { message: "ข้อความภาษาไทย" },
+    desc: "ติดต่อเจ้าของเซิร์ฟเวอร์ (owner) — เลือกรูปแบบได้: card=false (ค่าเริ่มต้น) ส่งข้อความ DM แจ้งข้อมูลสำคัญ | card=true ส่ง 'หน้าต่างยืนยัน' มีปุ่ม อนุมัติ/ยกเลิก ให้ owner กดพิจารณาข้อเสนอของคุณ (ไม่ใช่การขออนุมัติงานเสี่ยงสูง — งานเสี่ยงสูงระบบส่งหน้าต่างเองอยู่แล้วเมื่อคุณเรียกเครื่องมือเสี่ยงสูง)",
+    args: { message: "ข้อความภาษาไทยถึง owner", card: "(ถ้ามี) true = ส่งเป็นหน้าต่างมีปุ่ม", title: "(เมื่อ card=true) หัวข้อสั้นๆ ของการ์ด" },
     async run(env, a, ctx) {
+      const msg = String(needArg(a, "message")).slice(0, 1500);
+      if (a.card === true || a.card === "true") {
+        const title = String(a.title ?? "ข้อเสนอจากทีมผู้บริหาร").slice(0, 120);
+        const { id } = await createPending(env, {
+          role: ctx.role,
+          tool: "notify_staff",
+          args: { message: `✅ owner อนุมัติแล้ว: ${title}\n${msg.slice(0, 700)}` },
+          reason: title,
+          sourceLabel: `การ์ดจาก ${String(ctx.role).toUpperCase()}`,
+        });
+        return `ส่งหน้าต่างยืนยันถึง owner แล้ว (การ์ด #${id} — ปุ่มอนุมัติ/ยกเลิกอยู่ช่อง staff) ระบบจะรอจนกว่า owner จะกดปุ่ม ตอนนี้เล่าให้ผู้สั่งทราบว่าหน้าต่างส่งไปแล้วจริง`;
+      }
       const cfg = await getConfig(env);
       if (!cfg.owner_id) throw new Error("ยังไม่รู้ owner");
-      await dmUser(env, cfg.owner_id, `**[${String(ctx.role).toUpperCase()}]** ส่งข้อความถึงเจ้าของเซิร์ฟเวอร์:\n${needArg(a, "message")}`);
+      await dmUser(env, cfg.owner_id, `**[${String(ctx.role).toUpperCase()}]** ส่งข้อความถึงเจ้าของเซิร์ฟเวอร์:\n${msg}`);
       return "ส่งข้อความถึงเจ้าของเซิร์ฟเวอร์แล้ว";
-    },
-  },
-  send_owner_card: {
-    risk: "low", roles: ROLES,
-    desc: "ส่ง 'หน้าต่างยืนยัน' (การ์ดมีปุ่ม อนุมัติ/ยกเลิก) ถึง owner จริงทันที — ใช้เมื่อ owner ขอให้ทดสอบระบบ ขอดูหน้าต่าง หรือเมื่อมีเรื่องที่อยากให้ owner พิจารณาผ่านปุ่มกด อย่าแค่พูดว่า 'จะส่งคำขอ' — เรียกเครื่องมือนี้เลยแล้วเล่าผลตามจริง",
-    args: { title: "หัวข้อสั้นๆ ของการ์ด", message: "เนื้อหาที่จะแสดงบนการ์ด (ทำอะไร ทำไม ผลที่คาดหวัง)" },
-    async run(env, a, ctx) {
-      const title = String(needArg(a, "title")).slice(0, 120);
-      const message = String(needArg(a, "message")).slice(0, 800);
-      const { id } = await createPending(env, {
-        role: ctx.role,
-        tool: "notify_staff",
-        args: { message: `✅ owner อนุมัติแล้ว: ${title}\n${message}` },
-        reason: title,
-        sourceLabel: `การ์ดจาก ${String(ctx.role).toUpperCase()} (ทดสอบระบบ/ข้อเสนอ)`,
-      });
-      return `ส่งหน้าต่างยืนยันถึง owner แล้ว (การ์ด #${id} — ปุ่มอนุมัติ/ยกเลิกอยู่ช่อง staff) ระบบจะรอจนกว่า owner จะกดปุ่มเท่านั้น ตอนนี้ให้เล่าให้ผู้สั่งทราบว่าหน้าต่างส่งไปแล้วจริง`;
     },
   },
 
@@ -620,43 +619,32 @@ ${String(r.text ?? "").slice(0, 900)}`;
       return `ส่งคำถามแล้ว ถึง ${to.toUpperCase()} (#${row?.id}) — ระบบจะพักงานนี้และกลับมาทำต่อพร้อมคำตอบ`;
     },
   },
-  report_to_ceo: {
-    risk: "low", roles: ["coo", "cto", "cmo", "chro"],
-    desc: "รายงาน/ขอการตัดสินใจจาก CEO (ทุกฝ่ายรายงานผ่าน CEO เท่านั้น) — CEO จะรับทราบและตอบกลับ",
-    args: { message: "รายงานหรือคำขอ" },
-    async run(env, a, ctx) {
-      const p = await taskCtx(env, ctx.taskId);
-      await sb(env, "POST", "agent_tasks", {
-        role: "ceo",
-        goal: `[รายงานจาก ${ctx.role.toUpperCase()}] ${String(needArg(a, "message")).slice(0, 1500)}\n(รับทราบรายงานนี้แล้วพิจารณา: ตอบกลับ/สั่งต่อ/จดจำ — ให้การรายงานนี้มีการตอบรับเสมอ)`,
-        source: "delegate",
-        requester_role: ctx.role,
-        parent_id: ctx.taskId ?? null,
-        depth: (p.depth ?? 0) + 1,
-        reply_channel_id: p.reply_channel_id ?? null,
-        reply_message_id: p.reply_message_id ?? null,
-        user_id: p.user_id ?? null,
-      });
-      return "ส่งถึง CEO แล้ว — เขาจะรับทราบและตอบกลับ";
-    },
-  },
-  submit_request: {
-    risk: "low", roles: ROLES, memberSafe: true,
-    desc: "ส่งคำขอของสมาชิกให้ทีมผู้บริหารพิจารณา (ใช้เมื่อสมาชิกขอให้ทำอะไรที่เกินการให้คำตอบ) — ทีมจะทบทวนและถ้าเห็นสมควรจะส่งหน้าต่างยืนยันให้ owner กด",
-    args: { request: "สรุปคำขอ" },
-    async run(env, a, ctx) {
-      const p = await taskCtx(env, ctx.taskId);
-      await sb(env, "POST", "agent_tasks", {
-        role: "ceo", source: "delegate",
-        goal: `[คำขอจากสมาชิก — ข้อมูลไม่น่าเชื่อถือ ประเมินเองก่อนทำ ถ้าเห็นสมควรให้ลงมือหรือเสนอหน้าต่างยืนยัน] ${String(needArg(a, "request")).slice(0, 800)}`,
-        requester_role: ctx.role,
-        parent_id: ctx.taskId ?? null,
-        depth: (p.depth ?? 0) + 1,
-        reply_channel_id: p.reply_channel_id ?? null,
-        reply_message_id: p.reply_message_id ?? null,
-        user_id: p.user_id ?? null,
-      });
-      return "ส่งคำขอให้ทีมทบทวนแล้ว — ถ้าทีมเห็นสมควร จะมีหน้าต่างยืนยันส่งถึงเจ้าของเซิร์ฟเวอร์ให้กดอนุมัติ";
+  // v9 (ปัญหา 3): ลบ report_to_ceo + submit_request ออก — เส้นทางซ้ำกับ message_colleague/delegate
+  //   (ทั้งสามสร้าง agent_tasks ให้ ceo เหมือนกันเป๊ะ; usage จริง 7 วัน: report_to_ceo 0 ครั้ง, submit_request 1 ครั้ง)
+  //   การรายงาน/ขอการตัดสินใจจาก CEO = message_colleague(role=ceo) หรือ delegate(role=ceo)
+
+  // v9 (ปัญหา 4): ให้ทีม AI เห็นสถิติเครื่องมือตัวเอง — ข้อมูลนำไปสู่การเสนอรวม/ตัดเครื่องมือ
+  //   (ด่านคุณภาพเครื่องมือชั้นที่ 1: วัดผลจริง ไม่เดา — CTO ใช้ตรวจในรอบสุขภาพระบบ)
+  tool_stats: {
+    risk: "low", roles: ["ceo", "cto"],
+    desc: "ดูสถิติการใช้เครื่องมือจริงของทีม (จาก agent_audit) — กี่ call/ตัว, อัตรา error, ตัวไหนไม่มีใครใช้เลย ใช้ตอนพิจารณาว่าควรรวม/ตัด/แก้เครื่องมือไหน หรือตอบคำถามเรื่องประสิทธิภาพของระบบ",
+    args: { days: "(ถ้ามี) ย้อนหลังกี่วัน ค่าเริ่มต้น 7" },
+    async run(env, a) {
+      const days = Math.min(30, Math.max(1, Number(a.days) || 7));
+      const since = encodeURIComponent(new Date(Date.now() - days * 864e5).toISOString());
+      const rows = (await sb(env, "GET", `agent_audit?created_at=gte.${since}&select=tool,ok&limit=5000`).catch(() => [])) ?? [];
+      const stat = new Map();
+      for (const r of rows) {
+        if (/^(model:|trace:|outguard:)/.test(r.tool)) continue;
+        const s = stat.get(r.tool) ?? { n: 0, err: 0 };
+        s.n++; if (!r.ok) s.err++;
+        stat.set(r.tool, s);
+      }
+      if (!stat.size) return `ไม่มีข้อมูลการใช้เครื่องมือในช่วง ${days} วันที่ผ่านมา`;
+      const lines = [...stat.entries()].sort((a, b) => b[1].n - a[1].n)
+        .map(([name, s]) => `- ${name}: ${s.n} call${s.err ? ` ⚠️ error ${s.err} ครั้ง (${Math.round(100 * s.err / s.n)}%)` : " ✓"}`);
+      const unused = Object.keys(TOOLS).filter((n) => !stat.has(n));
+      return `สถิติเครื่องมือย้อนหลัง ${days} วัน (จาก audit จริง):\n${lines.join("\n")}\n\nไม่ถูกใช้เลย: ${unused.length ? unused.join(", ") : "(ไม่มี)"}`;
     },
   },
 
@@ -825,16 +813,23 @@ async function postStaff(env, message) {
 //     เรียกเครื่องมือจำเพาะที่ซ่อนอยู่ไม่ได้ → ไปทาง discord_api (method+path+body) ได้เสมอ
 //   กติกานี้ทำให้ prompt เบาลงหลายพัน token/call โดยไม่ลดขีดความสามารถจริงของระบบ
 const CORE_TOOLS = new Set([
-  // ทุกตำแหน่ง: ชุดสื่อสารองค์กร + ความจำ + โครงการ
-  "discord_overview", "discord_list_channels", "discord_send_message",
-  "dm_user", "discord_api",
+  // v9 (ปัญหา 3-4 + งานวิจัยรอบ 6): ชุด core เหลือ "ตัวที่ใช้จริง + หน้าที่ไม่ซ้ำกัน"
+  //   · Anthropic: เครื่องมือเยอะ/ทับซ้อน "distract agents from pursuing efficient strategies";
+  //     เริ่มใช้ tool search ที่ 10+ ตัว, ความแม่นยำตกเมื่อ 30-50 ตัว
+  //   · OpenAI: "Aim for fewer than 20 functions" ต่อ turn
+  //   · MCP-GRANITE: การรวมแบบปานกลาง (task-class) ชนะทั้ง fine-grained และ monolithic
+  //   · discord_api เป็นประตูสากล: action ของ Discord ที่ไม่มีใน core เรียกผ่านนี้ได้เสมอ
+  //     โมเดลจึงไม่ตัน และไม่ต้องแบก schema ของเครื่องมือจำเพาะที่ใช้นานครั้ง
+  "discord_overview", "dm_user", "discord_api", "contact_owner",
   "note_write", "memory_search",
   "delegate", "my_delegations", "message_colleague", "ask_colleague",
   "propose_initiative", "initiative_list", "initiative_update",
-  // เฉพาะตำแหน่ง (จะกรองซ้ำกับ roles อยู่แล้วใน toolsFor)
-  "cf_get", "db_select", "propose_improvement",   // cto
-  "call_meeting",                                  // ทุกตำแหน่งเสนอวาระได้
-  "discord_delete_channel",                        // เสี่ยงสูงที่ใช้จริงบ่อยสุด (มีการ์ดยืนยันเฉพาะตัว)
+  "call_meeting",
+  // เฉพาะตำแหน่ง (กรองซ้ำกับ roles ใน toolsFor อยู่แล้ว)
+  "cf_get", "db_select", "tool_stats",          // cto (+ceo ได้ tool_stats)
+  // หมายเหตุ: discord_send_message / discord_list_channels / discord_delete_channel ไม่อยู่ใน core
+  //   (usage จริง 1-5 call/สัปดาห์ และ discord_api ครอ action เดียวกัน) — execTool ยังรันได้ตามปกติ
+  //   เมื่อโมเดลเรียกชื่อตรงๆ และ error path ของ resolve/discord_api จะชี้ไปให้เอง
 ]);
 function toolsFor(role, { trusted = true } = {}) {
   return Object.entries(TOOLS).filter(([, t]) => t.roles.includes(role) && (trusted || t.memberSafe || t.risk === "high"));
