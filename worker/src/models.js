@@ -97,12 +97,20 @@ async function chatModel(env, { system, messages, model = {}, temperature = 0.45
       break;
     }
     try {
+      const t0 = Date.now();
       const text = await p.call({ system, messages, temperature, maxTokens });
+      // v8.4: บันทึกทุก provider ที่ตอบสำเร็จ (เดิมบันทึกแค่ Groq) — สถิติ token/latency ครบสายตา
+      //   gemini/workers-ai ไม่มี usage แบบละเอียด → ประมาณจากข้อความ (~3.5 chars/token ผสมไทย-อังกฤษ)
+      //   และวัดเวลาตอบจริง (ms) มาด้วย เพื่อเทียบความเร็วระหว่าง provider
+      const estTok = Math.round((String(system ?? "").length + messages.reduce((s, m) => s + String(m.content ?? "").length, 0) + String(text ?? "").length) / 3.5);
+      await recordUsage(env, `${p.name}:${p.name === "groq" ? (model?.groq ?? "default") : p.name === "gemini" ? (model?.gemini ?? "gemini-2.0-flash") : "cf"}`, estTok, false, 0, `${Date.now() - t0}ms`);
       if (text && String(text).trim()) return { text: String(text).trim(), provider: p.name };
       reasons.push(`${p.name}: ตอบกลับว่างเปล่า`);
     } catch (err) {
       console.error(`provider ${p.name} failed:`, err.message);
       reasons.push(`${p.name}: ${String(err.message).slice(0, 500)}`);
+      // v8.4: บันทึกความล้มของ fallback ด้วย (เดิมหายไปจาก audit ทั้งหมด)
+      await recordUsage(env, p.name, 0, true, 0, String(err.message).slice(0, 120));
       // error ที่ปลุก circuit breaker แล้วใน provider (429/4006) — ข้ามไป provider ถัดไปทันที ไม่รอเวลาเปล่า
       if (cooldownUntil(p.name)) continue;
     }
@@ -511,6 +519,94 @@ async function toolChat(env, { system, messages, tools, maxTokens = 2000 }) {
   throw new Error("groq tool-calling ล้มเหลว — " + (attempts.join(" | ") || "ไม่มีโมเดลพร้อมใช้"));
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// v8.4 cache probe (แผนรอบ 5): ทดสอบ prompt caching ของ Groq แบบแยกตัวแปร
+//
+// คำถามที่ต้องตอบให้จบ (จากรายงานรอบ 4):
+//   cached_tokens=0 ทุก call ทั้งที่ sticky key ยึดคีย์เดิมแล้ว เพราะอะไร?
+//
+// หลักฐานภายนอกที่รวบรวมไว้ (ค้นเมื่อ 25 ธ.ค. 2026):
+//   · GroqDocs: แคชอัตโนมัติ, ความยาวขั้นต่ำ 128-1024 token ตามโมเดล, อายุ ~2 ชม.
+//   · GroqDocs: "Changes to cached sections, including tool_choice and image usage,
+//     will invalidate the cache" — tool_choice เปลี่ยน = แคชพัง (ของเราคงที่ "auto")
+//   · litellm#16129 (Nov 2025): gpt-oss แฟมิลี่แจ้ง cached_tokens=0 ตลอดแม้ prefix ซ้ำเป๊ะ
+//     (known issue ที่ยังไม่มีใครตอบ — ปิดโดย stale bot)
+//
+// probe นี้ยิงตรงเข้า Groq ด้วย payload ที่เราคุมทุก byte: คีย์เดียวกัน (คีย์แรก), prefix
+// เหมือนกันเป๊ะระหว่าง call, ต่างกันทีละตัวแปร แล้วอ่าน usage ดิบกลับมาให้ดูเต็มๆ
+// ผลลัพธ์ที่ออกมาจะตัดสินได้ว่า: (ก) ระบบเราส่งอะไรทำให้แคชไม่เกิด (ข) Groq ไม่แคชงาน
+// แบบเรา (tools array) หรือ (ค) Groq แคชจริงแต่รายงาน cached_tokens ผิด
+// ─────────────────────────────────────────────────────────────────────────────
+async function groqProbe(env) {
+  const model = "openai/gpt-oss-120b";
+  const key = env.GROQ_API_KEY || env.GROQ_API_KEY_2;
+  if (!key) return { error: "ไม่มี GROQ key" };
+
+  // prefix ยาวกว่าเกณฑ์สูงสุด 1,024 token แน่นอน — ประมาณ ~1,400 token (ไทย ~3.2 chars/tok)
+  const longSystem = "คุณคือผู้ช่วยทดสอบแคชของระบบ ORDIVERITH " + ("โปรดจำข้อความอ้างอิงนี้ไว้ใช้ตลอดทั้งบทสนทนา: รหัสอ้างอิงคือ ORD-CACHE-2026-PROBE และค่าเซตนี้ต้องถูกใช้ซ้ำในทุกคำตอบเพื่อความสม่ำเสมอของผลทดสอบ ").repeat(10);
+  const shortSystem = "คุณคือผู้ช่วยทดสอบ ตอบสั้นๆ";
+  // เครื่องมือจำลอง 1 ตัว ขนาดเล็ก (เหมือนระบบจริงที่ส่ง tools ทุก call)
+  const oneTool = [{
+    type: "function",
+    function: {
+      name: "probe_ping",
+      description: "ทดสอบการเรียกเครื่องมือ",
+      parameters: { type: "object", properties: { msg: { type: "string", description: "ข้อความ" } }, required: ["msg"] },
+    },
+  }];
+
+  const shots = [
+    // (A) ไม่มี tools, system ยาว — เคสพื้นฐานที่ Groq อ้างว่าแคชอัตโนมัติ
+    { name: "A1_long_notools", system: longSystem, tools: null, waitMs: 2000 },
+    { name: "A2_long_notools", system: longSystem, tools: null, waitMs: 2000 },
+    // (B) มี tools, system ยาว — เคสของระบบเราจริง
+    { name: "B1_long_tools", system: longSystem, tools: oneTool, waitMs: 2000 },
+    { name: "B2_long_tools", system: longSystem, tools: oneTool, waitMs: 2000 },
+    // (C) ไม่มี tools, system สั้น — เคสควรไม่แคช (ต่ำกว่าเกณฑ์) = กลุ่มควบคุมลบ
+    { name: "C1_short_notools", system: shortSystem, tools: null, waitMs: 2000 },
+    { name: "C2_short_notools", system: shortSystem, tools: null, waitMs: 2000 },
+  ];
+
+  const out = { model, keyId: "k1", shots: [], note: "A/B ต่างกันที่ tools เท่านั้น; ทุกคู่ prefix เหมือนเป๊ะ; C คือกลุ่มควบคุม (ควร cached=0)" };
+  for (const s of shots) {
+    const payload = {
+      model,
+      messages: [
+        { role: "system", content: s.system },
+        { role: "user", content: `คำถามที่ ${s.name}: ตอบคำเดียวว่า "ok" พอ` },
+      ],
+      temperature: 0.3,
+      max_completion_tokens: 200,
+      reasoning_effort: "low",
+    };
+    if (s.tools) { payload.tools = s.tools; payload.tool_choice = "auto"; }
+    const t0 = Date.now();
+    try {
+      const res = await withTimeout(fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${key}`, "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }), 30e3);
+      const json = await res.json().catch(() => ({}));
+      out.shots.push({
+        name: s.name,
+        status: res.status,
+        ms: Date.now() - t0,
+        usage: json?.usage ?? null,
+        cached: json?.usage?.prompt_tokens_info?.cached_tokens ?? json?.usage?.prompt_tokens_details?.cached_tokens ?? null,
+        finish: json?.choices?.[0]?.finish_reason ?? null,
+      });
+    } catch (err) {
+      out.shots.push({ name: s.name, error: String(err.message).slice(0, 200) });
+    }
+    await sleep(s.waitMs);
+  }
+  // บันทึกลง audit เหมือนการเรียกปกติ — ให้เห็นในสายตาเดียวกับสถิติอื่น
+  const summary = out.shots.map((x) => `${x.name}:${x.cached ?? "?"}c/${x.ms ?? "?"}ms`).join(" | ").slice(0, 350);
+  await recordUsage(env, `${model}|probe`, 0, false, 0, summary);
+  return out;
+}
+
 export {
   WORKERS_AI_MODELS,
   chatModel,
@@ -520,4 +616,5 @@ export {
   routeToModel,
   selfTest,
   refreshGroqModels,
+  groqProbe,
 };
