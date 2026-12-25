@@ -120,6 +120,16 @@ async function updateInitiative(env, { id, status, progress, task_index, task_st
   }
 
   // ทำเครื่องหมายงานย่อยว่าเสร็จ/ติดขัด
+  // v8.4b (จากโครงการนำร่อง #2 จริง, 25 ธ.ค. 02:05): COO ส่ง task_status=done โดยไม่มี task_index
+  //   → งานย่อยไม่ถูก mark เงียบๆ โครงการค้าง 1/2 ตลอด — แก้: ไม่มี task_index แต่มี task_status
+  //   = smart-match งานย่อย "ชิ้นแรกที่ยัง todo และเป็นของ role ผู้รายงาน" ให้เอง (เจาะจงกว่าทางเลือกอื่น
+  //   และไม่เผลอไป mark งานของคนอื่น — ถ้าไม่เจอจึง fallback ไปทุก role ที่ยัง todo)
+  if ((task_index === undefined || task_index === null || task_index === "") && String(task_status ?? "").trim()) {
+    const tasksNow = Array.isArray(row.tasks) ? row.tasks : [];
+    let mi = tasksNow.findIndex((t) => t?.status === "todo" && t?.role === role);
+    if (mi < 0) mi = tasksNow.findIndex((t) => t?.status === "todo");
+    if (mi >= 0) task_index = mi + 1;
+  }
   if (task_index !== undefined && task_index !== null && task_index !== "") {
     const tasks = Array.isArray(row.tasks) ? [...row.tasks] : [];
     const i = Number(task_index) - 1;
