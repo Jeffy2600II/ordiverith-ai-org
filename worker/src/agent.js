@@ -18,7 +18,7 @@
 //   · ส่ง requester ให้การ์ดอนุมัติ + บันทึกเฉพาะ "บันทึกการลงมือ" ไม่ใช่คำตอบ
 import { chatModel, toolChat, explainError } from "./models.js";
 import { PERSONAS } from "./prompts.js";
-import { guardedExec, schemaToolsFor, postStaff, delegateResultGate, BOUNCE_MARKER } from "./guard.js";
+import { guardedExec, schemaToolsFor, postStaff, delegateResultGate, actionResultGate, BOUNCE_MARKER } from "./guard.js";
 import { sb, getConfig } from "./db.js";
 import { editOriginal } from "./discord.js";
 import { trim } from "./util.js";
@@ -201,8 +201,11 @@ async function runChat(env, task, { budgetMs = 24e3 } = {}) {
     } catch (err) {
       // เครื่องมือใช้ไม่ได้ (โมเดล/โควตา) → ตอบจากความรู้+ความจำเท่าที่มี
       try {
+        // v8.4: บั๊กที่จับได้จากงานจริง #240 (25 ธ.ค.): fallback ไม่มี tool-calling → โมเดลแต่งผลว่า
+        //   "เสนอโครงการแล้ว/ใช้เครื่องมือแล้ว" ทั้งที่ไม่ได้เรียกอะไรเลย (initiative ไม่ถูกสร้างจริงใน DB)
+        //   → fallback ต้องพูดตรงๆ ว่ายังลงมือไม่ได้จริง ห้ามอ้างความสำเร็จที่ไม่มีหลักฐาน ห้ามแต่งตัวเลข/รายชื่อ
         const fb = await chatModel(env, {
-          system: system + `\n\n(ตอนนี้ใช้เครื่องมือไม่ได้ ตอบจากความรู้และความจำที่มี ถ้าต้องใช้ข้อมูลสดของเซิร์ฟเวอร์ให้บอกตรงๆ) ตอบเป็น JSON อ็อบเจ็กต์เดียว: {"final":"คำตอบ"}`,
+          system: system + `\n\n(สำคัญ: ขณะนี้ชุดเครื่องมือใช้ไม่ได้ชั่วคราว — คุณยังไม่ได้ลงมืออะไรเป็นชิ้นเป็นอัน และไม่มีข้อมูลสดจากเซิร์ฟเวอร์ ดังนั้น: ห้ามอ้างว่าทำสำเร็จ/สร้าง/ส่ง/เรียกเครื่องมือแล้ว ห้ามแต่งตัวเลขหรือรายชื่อจากเซิร์ฟเวอร์ ให้บอกผู้ใช้ตรงๆ ว่าคำสั่งนั้นยังไม่ได้ถูกปฏิบัติ ระบบจะลงมือจริงอัตโนมัติในรอบถัดไป แล้วตอบส่วนที่ตอบได้จากความรู้/ความจำเท่านั้น) ตอบเป็น JSON อ็อบเจ็กต์เดียว: {"final":"คำตอบ"}`,
           messages: msgs.filter((m) => m.role === "user" || m.role === "assistant").map((m) => ({ role: m.role, content: String(m.content ?? "") })),
           model: persona.model, temperature: 0.6, maxTokens: 900,
         });
@@ -370,6 +373,22 @@ async function processTask(env, taskId, opts) {
       steps: 0,
     }, "return=minimal").catch(() => {});
     await postStaff(env, `🔁 **[ระบบคุณภาพ]** งาน #${task.id} (${String(locked.role).toUpperCase()}) ตอบกลับโดยไม่มีหลักฐานการลงมือ — ตีกลับให้ทำจริง (ครั้งที่ ${gate.bounce})`).catch(() => {});
+    return { done: false, bounced: true };
+  }
+  // v8.4 จุดฝังสกิล #3: ด่านตรวจ "อ้างสำเร็จโดยไม่ได้ลงมือ" ของงานสนทนาคนจริง
+  //   (จากบั๊กจริงงาน #240: fallback แต่งผล "เสนอโครงการแล้ว+สถิติเซิร์ฟเวอร์" ทั้งที่ไม่ได้เรียกเครื่องมือเลย)
+  //   งานที่ขอให้ลงมือ + ไม่มี tool call + คำตอบอ้างความสำเร็จ = ไม่ปิด ตีกลับ 1 รอบให้เส้นทางหลักทำจริง
+  //   (งานสนทนาห้ามค้างนาน — ตีกลับสูงสุด 1 ครั้งเท่านั้น)
+  const agate = actionResultGate(locked, result, result.actions?.length ?? 0);
+  if (!agate.pass) {
+    const nudge = { role: "user", content: `(ระบบตรวจ${BOUNCE_MARKER} ครั้งที่ ${agate.bounce}) คำตอบก่อนหน้าอ้างว่าลงมือสำเร็จ แต่ระบบไม่พบร่องรอยการเรียกเครื่องมือจริงแม้แต่ครั้งเดียว — ห้ามอ้างความสำเร็จที่ไม่มีหลักฐาน กรุณาเรียกเครื่องมือทำงานนี้จริง (เช่น propose_initiative ถ้าโจทย์ขอเสนอโครงการ) แล้วตอบใหม่ ถ้าเครื่องมือยังใช้ไม่ได้จริง ให้บอกผู้ใช้ตรงๆ ว่ายังไม่ได้ลงมือ อย่าแต่งผลลัพธ์หรือตัวเลข)\n\n[งานเดิม]\n${String(locked.goal ?? "").slice(0, 900)}` };
+    await sb(env, "PATCH", `agent_tasks?id=eq.${task.id}`, {
+      status: "open",
+      locked_until: null,
+      history: [nudge],
+      steps: 0,
+    }, "return=minimal").catch(() => {});
+    await postStaff(env, `🔁 **[ระบบคุณภาพ]** งาน #${task.id} (${String(locked.role).toUpperCase()}) อ้างความสำเร็จโดยไม่มีการเรียกเครื่องมือ — ตีกลับให้ทำจริง (ครั้งที่ ${agate.bounce})`).catch(() => {});
     return { done: false, bounced: true };
   }
   // v6: งานสนทนาเก็บแค่ "บันทึกการลงมือ" (ถ้ามี) — ไม่เก็บเนื้อหาคำตอบ
