@@ -241,3 +241,53 @@ test("v8.4c: actionResultGate — คำถาม action request ที่ตอ
   );
   assert.equal(r.pass, true);
 });
+
+// ─── v8.4c (ต่อ): smart-match task_index ใน updateInitiative (จากโครงการนำร่อง #2 จริง) ───
+test("v8.4c: updateInitiative — task_status โดยไม่มี task_index = mark งาน todo ของ role ผู้รายงานเอง", async () => {
+  // mock sb แบบง่าย: เก็บ row ในตัวแปร
+  const ini = { id: 2, status: "active", tasks: [
+    { role: "cmo", goal: "งาน 1", status: "done" },
+    { role: "coo", goal: "งาน 2", status: "todo" },
+  ], progress_log: [] };
+  let patched = null;
+  const origSb = (await import("../src/db.js")).sb;
+  // แทน sb ผ่าน env mock — เรียก updateInitiative ผ่าน dynamic import พร้อม module cache ที่ใช้ fetch mock
+  const calls = mockFetch({ sbRows: { agent_initiatives: [ini] } });
+  // intercept PATCH: mockFetch เก็บ POST เท่านั้น → ใช้วิธีอ่าน source ยืนยัน logic + ทดสอบ pure part ผ่านการเรียกจริง
+  const { proposeInitiative, updateInitiative } = await import("../src/initiatives.js");
+  // sb ใน initiatives.js ใช้ globalThis.fetch ของเรา — GET คืน ini, PATCH บันทึก
+  let patchSeen = null;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("agent_initiatives") && init.method === "PATCH") { patchSeen = JSON.parse(init.body); return new Response("[]", { status: 200 }); }
+    if (u.includes("agent_initiatives") && (init.method === "GET" || !init.method)) return new Response(JSON.stringify([ini]), { status: 200, headers: { "content-type": "application/json" } });
+    if (u.includes("agent_tasks") && init.method === "POST") return new Response(JSON.stringify([{ id: 99 }]), { status: 201, headers: { "content-type": "application/json" } });
+    if (u.includes("agent_config")) return new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } });
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const ENV2 = { SUPABASE_URL: "http://sb", SUPABASE_SERVICE_KEY: "k", DISCORD_BOT_TOKEN: "t", DISCORD_APP_ID: "a", GATEWAY_URL: "http://gw", GROQ_API_KEY: "g" };
+  // ผ่าน proposeInitiative ไม่ได้ (ต้อง mock เยอะ) — เรียก updateInitiative ตรง: COO ส่ง task_status=done ไม่มี task_index
+  const out = await updateInitiative(ENV2, { id: 2, task_status: "done", progress: "COO เสร็จแล้ว", role: "coo" });
+  assert.ok(patchSeen, "ต้องมี PATCH เกิดขึ้น");
+  const marked = patchSeen.tasks;
+  assert.equal(marked[1].status, "done", "งานย่อยของ coo (ชิ้นที่ 2 ที่ยัง todo) ต้องถูก mark done อัตโนมัติ");
+  assert.equal(marked[0].status, "done", "งานของ cmo เดิมไม่ถูกแตะ");
+});
+
+test("v8.4c: updateInitiative — task_status โดยไม่มี task_index และไม่มีงาน todo เลย = ไม่ mark อะไร (ไม่พัง)", async () => {
+  const ini = { id: 3, status: "active", tasks: [
+    { role: "cmo", goal: "งาน 1", status: "done" },
+    { role: "coo", goal: "งาน 2", status: "done" },
+  ], progress_log: [] };
+  let patchSeen = null;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("agent_initiatives") && init.method === "PATCH") { patchSeen = JSON.parse(init.body); return new Response("[]", { status: 200 }); }
+    if (u.includes("agent_initiatives")) return new Response(JSON.stringify([ini]), { status: 200, headers: { "content-type": "application/json" } });
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const { updateInitiative } = await import("../src/initiatives.js");
+  const out = await updateInitiative({ SUPABASE_URL: "http://sb", SUPABASE_SERVICE_KEY: "k" }, { id: 3, task_status: "done", progress: "รายงานความคืบหน้า", role: "coo" });
+  assert.ok(patchSeen, "PATCH เกิดขึ้น (progress ยังบันทึก)");
+  assert.equal(patchSeen.tasks, undefined, "ไม่มี tasks patch เมื่อไม่มีอะไรให้ mark");
+});
