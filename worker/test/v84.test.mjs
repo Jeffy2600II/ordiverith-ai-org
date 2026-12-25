@@ -85,8 +85,9 @@ test("v8.4: chatModel — ทุก provider ล้ม → ทุกตัวม
 
 // ─── 3+4: groqProbe โครงสร้าง ───
 test("v8.4: groqProbe — ยิง 6 shots ครบ 3 กลุ่ม และคู่เดียวกัน prefix เหมือนเป๊ะ ต่างกันแค่ตัวแปรที่ตั้งใจ", async () => {
+  // preflight กิน 1 reply + 6 shots = ต้องเตรียม mock 7 ชุด (แถวแรกสำหรับ preflight)
   const calls = mockFetch({
-    groqQueue: Array.from({ length: 6 }, (_, i) => ({
+    groqQueue: Array.from({ length: 7 }, (_, i) => ({
       choices: [{ message: { content: "ok" } }],
       usage: { total_tokens: 1500, prompt_tokens_info: { cached_tokens: i >= 1 ? 1400 : 0 } },
     })),
@@ -98,12 +99,13 @@ test("v8.4: groqProbe — ยิง 6 shots ครบ 3 กลุ่ม แล�
   const by = Object.fromEntries(out.shots.map((s) => [s.name, s]));
   for (const n of ["A1_long_notools", "A2_long_notools", "B1_long_tools", "B2_long_tools", "C1_short_notools", "C2_short_notools"]) {
     assert.ok(by[n], `ต้องมี shot ${n}`);
-    assert.equal(by[n].status, 200);
+    assert.equal(by[n].status, 200, `${n} status`);
   }
-  // ตรวจ request จริงที่ยิงไป: คู่ A เหมือนเป๊ะ, B มี tools, C สั้น
+  // ตรวจ request จริงที่ยิงไป: คู่ A เหมือนเป๊ะ, B มี tools, C สั้น (ข้าม preflight ตัวแรก)
   const reqs = calls.filter((c) => c.u.startsWith("https://api.groq.com/"));
-  assert.equal(reqs.length, 6);
-  const [a1, a2, b1, b2, c1, c2] = reqs.map((r) => r.body);
+  assert.equal(reqs.length, 7);
+  const [pf, a1, a2, b1, b2, c1, c2] = reqs.map((r) => r.body);
+  assert.ok(String(a1.messages[0].content).length > 500, "A ต้องเป็น system ยาว");
   assert.equal(a1.messages[0].content, a2.messages[0].content, "คู่ A prefix ต้องเหมือนกันเป๊ะ");
   assert.equal(b1.messages[0].content, b2.messages[0].content, "คู่ B prefix ต้องเหมือนกันเป๊ะ");
   assert.equal(a1.messages[0].content, b1.messages[0].content, "A กับ B ใช้ prefix ยาวเดียวกัน (ต่างที่ tools)");
@@ -111,8 +113,27 @@ test("v8.4: groqProbe — ยิง 6 shots ครบ 3 กลุ่ม แล�
   assert.ok(!a1.tools, "A ต้องไม่มี tools");
   assert.ok(c1.messages[0].content.length < 100, "C ต้องเป็น system สั้น (ต่ำกว่าเกณฑ์แคช)");
   assert.equal(c1.messages[0].content, c2.messages[0].content, "คู่ C prefix ต้องเหมือนกันเป๊ะ");
-  // ทุก request ใช้คีย์เดียวกัน (k1 = GROQ_API_KEY)
-  assert.ok(reqs.every((r) => String(r.headers?.Authorization ?? r.headers?.get?.("Authorization") ?? "").includes("Bearer g1") || JSON.stringify(r.headers).includes("g1")), "ทุก shot ต้องใช้คีย์เดียวกัน");
+  // ทุก request ใช้คีย์เดียวกัน (preflight เลือกแล้ว)
+  assert.ok(reqs.every((r) => JSON.stringify(r.headers).includes("g1")), "ทุก shot ต้องใช้คีย์เดียวกัน");
+});
+
+test("v8.4: groqProbe — คีย์แรกโดน 403 → preflight ข้ามไปคีย์สองอัตโนมัติ", async () => {
+  // preflight กิน 2 ครั้ง (k1 โดน 403, k2 ผ่าน) + 6 shots = 8 mock replies
+  const calls = mockFetch({
+    groqQueue: [
+      { __status: 403, error: { message: "Forbidden" } }, // preflight k1 → 403
+      { choices: [{ message: { content: "ok" } }], usage: { total_tokens: 5 } }, // preflight k2 → ผ่าน
+      ...Array.from({ length: 6 }, () => ({ choices: [{ message: { content: "ok" } }], usage: { total_tokens: 100 } })),
+    ],
+    sbRows: { agent_config: cfgRows },
+  });
+  const { groqProbe } = await import("../src/models.js");
+  const out = await groqProbe(ENV);
+  assert.equal(out.keyId, "k2", "ต้องเลือกคีย์สอง");
+  assert.ok(out.shots.every((s) => s.status === 200), "ทุก shot ต้องสำเร็จด้วยคีย์สอง");
+  const reqs = calls.filter((c) => c.u.startsWith("https://api.groq.com/"));
+  assert.equal(reqs.length, 8, "preflight 2 + shots 6");
+  assert.ok(reqs[2] && JSON.stringify(reqs[2].headers).includes("g2"), "shot แรกหลัง preflight ต้องใช้ g2");
 });
 
 test("v8.4: groqProbe — บันทึกสรุปผลลง agent_audit เป็น model:...|probe", async () => {
