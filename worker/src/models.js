@@ -14,6 +14,15 @@ const WORKERS_AI_MODELS = [
 
 // Circuit breaker — พัก provider ที่โควตาหมดชั่วคราว ไม่ยิงซ้ำเปล่า ๆ จนครบกำหนด (อยู่ในชีวิตของ isolate เดียวกัน)
 const COOLDOWN = new Map();
+// v9.1 (ปัญหา 2 ของ owner): jitter ทุก cooldown — งานวิจัย AWS "Exponential Backoff and Jitter" +
+//   Google SRE ch.22: เมื่อทุก client ตื่นพร้อมกันเป๊ะ (เดิม: cooldown หมดตอนเดียวกัน ทุก key×โมเดลยิง burst 4 ครั้ง
+//   พร้อมกันใน 1 วินาที = เจอ 429/403 รอบใหม่เป็นชุดทันที ตามที่เห็นใน audit 26 ชม.)
+//   Full Jitter: sleep = random(0, cap) แต่เราต้องการ floor ที่ retry-after ของผู้ให้บริการ
+//   → Equal Jitter: floor + random(0, floor) = กระจาย 1-2 เท่าของเวลาที่แจ้น
+function jitterMs(baseMs) {
+  const floor = Math.max(0, baseMs);
+  return floor + Math.floor(Math.random() * Math.min(floor, 30e3));
+}
 function setCooldown(name, ms) { COOLDOWN.set(name, Date.now() + ms); }
 async function persistCooldown(env, name, ms) {
   try { await setConfig(env, 'cd_' + name, new Date(Date.now() + ms).toISOString()); } catch (e) { console.error('persist cooldown failed:', e.message); }
@@ -201,6 +210,9 @@ async function recordUsage(env, modelName, tokens, isErr, cached = 0, why = "") 
 
     const GROQ_STATE = new Map();
     const GROQ_NEXT_SLOT = new Map();
+    // v9.1 (ปัญหา 2): gap ระหว่าง call ต่อคีย์ ปรับตาม token คงเหลือจริง (TPM 8K/org งบใหม่)
+    //   เหลือมาก → 350ms พอ · เหลือ <2 เท่าของความต้องการ → ยืดเป็น 2-4 วิ กันโดน 429 ก่อนเกิด
+    //   (audit จริง: 429 ra=3-37s ถี่แม้ยิง 2-6 call/นาที = โดน TPM ไม่ใช่ RPM)
     const GROQ_MIN_GAP_MS = 350;
     let GROQ_RR = 0;
     // v8.2 sticky key: ยึดคีย์เดียวต่อโมเดลจนกว่าจะพัง เพื่อให้ prompt cache ของ Groq (ผูกกับองค์กร) ได้ prefix เดิมต่อเนื่อง
@@ -235,6 +247,8 @@ async function recordUsage(env, modelName, tokens, isErr, cached = 0, why = "") 
 
     function pickKey(keys, model, tried, cfg) {
       const now = Date.now();
+      // v9.1: 403 IP-level → พักทั้ง provider (cd_groq) ทุกคีย์หยุดยิง ไม่มีการยิงเปล่าระหว่างรอ
+      if (cooldownUntil("groq")) return null;
       // v8.2 sticky: มีคีย์ที่กำลังยึดอยู่และยังไม่พัง/ไม่ถูกลองแล้ว → ใช้ต่อทันที (ไม่สนคะแนนโควตา)
       let stickyId = GROQ_STICKY.get(model) || loadSticky(cfg, model);
       if (stickyId && !tried.has(stickyId) && !cooldownUntil(cdName(model, stickyId))) {
@@ -254,10 +268,14 @@ async function recordUsage(env, modelName, tokens, isErr, cached = 0, why = "") 
       return tied[GROQ_RR++ % tied.length];
     }
 
-    async function reserveSlot(keyId) {
+    async function reserveSlot(keyId, model) {
       const now = Date.now();
+      // v9.1: gap แบบปรับตัว — ถ้า token เหลือน้อย (ใกล้ติด TPM 8K) ยืดช่วงห่างเป็นวินาที
+      const st = GROQ_STATE.get(keyId + "|" + model);
+      const low = st && st.rem < (st.need || 3000) * 2.5;
+      const gap = low ? 2000 + Math.floor(Math.random() * 2000) : GROQ_MIN_GAP_MS + Math.floor(Math.random() * 150); // jitter ทุก call
       const at = Math.max(now, GROQ_NEXT_SLOT.get(keyId) || 0);
-      GROQ_NEXT_SLOT.set(keyId, at + GROQ_MIN_GAP_MS);
+      GROQ_NEXT_SLOT.set(keyId, at + gap);
       if (at > now) await sleep(at - now);
     }
 
@@ -272,7 +290,7 @@ async function recordUsage(env, modelName, tokens, isErr, cached = 0, why = "") 
         tried.add(k.id);
         // v8.2: ยึดคีย์นี้ต่อ (แคช prefix ของ org เดิม) — เฉพาะเมื่อได้คีย์จากการเลือกใหม่ ไม่ใช่ครั้งแรกของ sticky เดิม
         if (GROQ_STICKY.get(model) !== k.id) saveSticky(env, model, k.id);
-        await reserveSlot(k.id);
+        await reserveSlot(k.id, model);
         let res, bodyTxt;
         try {
           res = await withTimeout(fetch("https://api.groq.com/openai/v1/chat/completions", {
@@ -302,8 +320,23 @@ async function recordUsage(env, modelName, tokens, isErr, cached = 0, why = "") 
         if (res.status === 429 || res.status === 401 || res.status === 403) {
           const msg = String(json?.error?.message || bodyTxt).replace(/\s+/g, " ");
           let waitMs = retryAfter * 1000 || parseDur((msg.match(/try again in ([0-9hms.]+)/i) || [])[1]);
-          if (res.status !== 429) waitMs = 10 * 60e3;
-          waitMs = Math.min(Math.max(waitMs || 60e3, 5e3), 24 * 36e5);
+          // v9.1 (ปัญหา 2 ของ owner): แยกวิธีจัดการตามชนิดความล้มเหลว
+          //   · 429 = โควตา (TPM 8K/RPM 10 ต่อ org ตามงบใหม่ 14 ธ.ค. 2026) → เคารพ retry-after เป็นพื้น + jitter
+          //   · 403 แบบไม่มี detail (Forbidden เปล่าๆ) = IP แชร์ของ Cloudflare Workers โดน edge ของ Groq
+          //     บล็อกชั่วคราว (พิสูจน์จาก pattern: ทั้ง 2 องค์กร+ทุกโมเดลล้มพร้อมกัน, ra=? rem=?)
+          //     → การยิงซ้ำเร็วๆ ยิ่งเข้าโซน WAF ต้องพักยาว 10-15 นาที + jitter และพักทั้ง provider
+          //     ไม่ใช่ราย key (ปัญหาอยู่ที่ IP ไม่ใช่คีย์ — เดิมพักพร้อมกันเป๊ะแล้วตื่นพร้อมกันเป๊ะ = burst ซ้ำ)
+          //   · 401 = คีย์เสีย (ถาวร) → พักยาว
+          if (res.status === 429) {
+            waitMs = waitMs || 20e3; // Groq ไม่ให้ ra บางครั้ง — ค่าเริ่มต้น 20 วิ (TPM window กว้างกว่านั้น)
+            waitMs = jitterMs(Math.min(Math.max(waitMs, 5e3), 5 * 60e3));
+          } else if (res.status === 403) {
+            waitMs = jitterMs((10 + Math.floor(Math.random() * 5)) * 60e3); // 10-15 นาที + jitter
+            setCooldown("groq", waitMs); // พักทั้ง provider ที่ระดับ IP — ทุก key หยุดยิงไปเลย
+            await persistCooldown(env, "groq", waitMs);
+          } else { // 401
+            waitMs = 60 * 60e3;
+          }
           setCooldown(cdName(model, k.id), waitMs);
           await persistCooldown(env, cdName(model, k.id), waitMs);
           if (GROQ_STICKY.get(model) === k.id) clearSticky(env, model); // v8.2: คีย์ที่ยึดอยู่พัง → ปล่อยให้เลือกใหม่รอบถัดไป
