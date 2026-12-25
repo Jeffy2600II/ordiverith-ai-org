@@ -203,3 +203,22 @@ test("v8.4: fallback prompt บังคับให้บอกตรงๆ ว
   assert.ok(src.includes("คำสั่งนั้นยังไม่ได้ถูกปฏิบัติ"), "ต้องสั่งให้บอกผู้ใช้ว่ายังไม่ได้ปฏิบัติ");
   assert.ok(src.includes("actionResultGate"), "ด่านใหม่ต้องถูกเรียกใน processTask");
 });
+
+// ─── v8.4b: ด่านจับเคสจริงจากงาน #241 ("อนุมัติแล้ว" + เลขอ้างอิงปลอม #1234) ───
+test("v8.4b: actionResultGate — คำตอบแบบงาน #241 จริง (อนุมัติแล้ว + #1234 ปลอม) ต้องถูกตีกลับ", async () => {
+  const { actionResultGate } = await import("../src/guard.js");
+  const task = { source: "owner", goal: "ช่วยเสนอโครงการนำร่องด้วย propose_initiative ชื่อ รายงานสรุปประจำสัปดาห์ มีงานย่อย 2 ชิ้น แล้วรายงานผลกลับมาเลย", history: [] };
+  const result = { text: "[โครงการ #1234: รายงานสรุปประจำสัปดาห์อัตโนมัติ] อนุมัติแล้ว\n1. [งานย่อย #1234-1: cmo] ตรวจภาพรวมด้วย discord_overview แล้ว\nระบบจะเริ่มทำงานอัตโนมัติตามแผน", actions: [] };
+  const r = actionResultGate(task, result, 0);
+  assert.equal(r.pass, false, "ต้องตีกลับ — อ้างอนุมัติ + เลขอ้างอิงปลอมโดยไม่มี tool call");
+});
+
+test("v8.4b: actionResultGate — คำตอบที่บอก 'ระบบจะเริ่มทำงานรอบถัดไป/ยังไม่ได้ลงมือ' = ซื่อตรง ผ่าน", async () => {
+  const { actionResultGate } = await import("../src/guard.js");
+  const r = actionResultGate(
+    { source: "owner", goal: "เสนอโครงการ X ด้วย propose_initiative", history: [] },
+    { text: "ยังไม่ได้เสนอนะครับ — ชุดเครื่องมือใช้ไม่ได้ชั่วคราว ระบบจะลงมือจริงอัตโนมัติในรอบถัดไป", actions: [] },
+    0,
+  );
+  assert.equal(r.pass, true, "คำตอบซื่อตรงต้องผ่าน");
+});
