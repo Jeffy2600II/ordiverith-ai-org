@@ -117,12 +117,12 @@ async function onMessage(msg) {
     { content: content.slice(0, 1900), allowed_mentions: { parse: [] }, ...(ref ? { message_reference: { message_id: msg.id } } : {}) }).catch((e) => log.error("[reply]", e.message));
   try {
     const r = await fetch(WORKER_BASE + "/internal/task", {
-      method: "POST", headers: { "Content-Type": "application/json", "x-internal-secret": SECRET }, signal: AbortSignal.timeout(40000),
+      method: "POST", headers: { "Content-Type": "application/json", "x-internal-secret": SECRET }, signal: AbortSignal.timeout(90000), // v8: 40→90s รองรับการส่งต่อให้เพื่อนร่วมทีมแบบ inline (ผู้รับลงมือทันทีในคราวเดียวกัน)
       body: JSON.stringify({ role: m ? m[1].toLowerCase() : undefined, channel_context: ctx, question: clean.replace(/^(ceo|coo|cto|cmo|chro)\b\s*/i, ""), user_id: msg.author.id, username: String(msg.author.username || "").slice(0, 32), channel_id: msg.channel_id, message_id: msg.id }),
     });
     if (!r.ok) throw new Error("worker " + r.status);
     const out = await r.json();
-    const sent = await reply(out.text || "⏳ งานเข้าคิวแล้ว กำลังประมวลผลต่อ — คำตอบจะตามมาในช่องนี้", !!out.text);
+    const sent = await reply(out.text || "⏳ กำลังทำอยู่ คำตอบจะตามมาในช่องนี้ครับ/ค่ะ", !!out.text);
     // ผูก id ข้อความบอทกับงาน เพื่อให้ผู้ใช้ reply ข้อความนี้แล้วคุยต่อได้
     if (sent?.id && out.task_id && out.text) {
       fetch(WORKER_BASE + "/internal/bind", { method: "POST", headers: { "Content-Type": "application/json", "x-internal-secret": SECRET }, body: JSON.stringify({ task_id: out.task_id, bot_message_id: sent.id }), signal: AbortSignal.timeout(10000) }).catch((e) => log.error("[bind]", e.message));
