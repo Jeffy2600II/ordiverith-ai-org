@@ -1,0 +1,118 @@
+// openaiCompat.js — v16 (P2-1): ชั้นโมเดลสำรองใหม่แบบ OpenAI-compatible
+//   Z.ai (GLM Flash — ฟรีถาวร, docs.z.ai/guides/overview/pricing) และ
+//   OpenRouter (:free — 50 req/วัน หรือ 1,000 req/วันเมื่อซื้อเครดิตสะสม $10,
+//   openrouter.ai/docs/api-reference/limits)
+//   ทั้งคู่ใช้โปรโตคอล /chat/completions แบบเดียวกับ Groq จึงเสียบ toolChat ต่อท้าย Groq ได้ตรง ๆ
+//   key อ่านได้จาก 2 ที่: secret ของ Worker (ZAI_API_KEY / OPENROUTER_API_KEY) หรือ
+//   Supabase config (zai_api_key / openrouter_api_key) — owner ใส่เองได้ด้วย /setconfig
+//   ไม่มี key = available:false ผ่านเงียบ ๆ ไม่กระทบระบบเดิม
+
+async function getCfgValue(env, cfgKeys) {
+  // env secret ก่อน → แล้ว Supabase config (แบบ lazy import กัน circular)
+  for (const k of cfgKeys.env) {
+    if (env?.[k]) return env[k];
+  }
+  try {
+    const { getConfig } = await import("../data/store.js");
+    for (const k of cfgKeys.db) {
+      const v = await getConfig(env, k).catch(() => null);
+      if (v) return v;
+    }
+  } catch { /* db ไม่พร้อม = ไม่มี key */ }
+  return null;
+}
+
+// เรียก OpenAI-compatible endpoint แบบ tool-calling
+//   คืน { message, model, tokens, cached } เหมือนชั้นอื่นของ toolChat ทุกประการ
+async function openaiCompatToolCall(env, { endpoint, apiKey, model, system, messages, tools, maxTokens, extraHeaders = {} }) {
+  const t0 = Date.now();
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+      ...extraHeaders,
+    },
+    body: JSON.stringify({
+      model,
+      messages: [{ role: "system", content: system }, ...messages],
+      tools,
+      tool_choice: "auto",
+      temperature: 0.3,
+      max_tokens: maxTokens,
+    }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const bodyTxt = await res.text();
+  if (!res.ok) {
+    const err = new Error(`${model}: ${res.status} ${bodyTxt.slice(0, 180)}`);
+    err.status = res.status;
+    throw err;
+  }
+  const j = JSON.parse(bodyTxt);
+  const message = j?.choices?.[0]?.message;
+  const tokens = j?.usage?.total_tokens || 0;
+  if (!message) throw new Error(`${model}: ตอบกลับว่าง`);
+  // v14 ระยะ 1: จับเวลาเหมือนชั้นอื่น (audit ผ่าน recordUsage ที่ caller)
+  return { message, model, tokens, cached: 0, ms: Date.now() - t0, body: j };
+}
+
+// ── ชั้น T5: Z.ai GLM Flash (ฟรีถาวร — ทดสอบ tool calling จริงก่อนใช้) ──
+const ZAI_MODELS = ["glm-4.5-flash", "glm-4.7-flash"];
+
+async function zaiToolLayer(env, { system, messages, tools, maxTokens }, attempts, recordUsage) {
+  const key = await getCfgValue(env, { env: ["ZAI_API_KEY"], db: ["zai_api_key"] });
+  if (!key) return false;
+  for (const model of ZAI_MODELS) {
+    try {
+      const r = await openaiCompatToolCall(env, {
+        endpoint: "https://api.z.ai/api/paas/v4/chat/completions",
+        apiKey: key,
+        model,
+        system, messages, tools, maxTokens,
+      });
+      if (r.message) {
+        if (recordUsage) await recordUsage(env, model, r.tokens, false, 0, `ms=${r.ms}`).catch(() => {});
+        return r;
+      }
+      attempts.push(`zai/${model}: ตอบกลับว่าง`);
+    } catch (err) {
+      attempts.push(`zai/${model}: ${String(err.message).slice(0, 90)}`);
+    }
+  }
+  return false;
+}
+
+// ── ชั้น T6: OpenRouter :free (glm-5.3:free, intellect-4:free ฯลฯ — รองรับ tool calling) ──
+const OR_FREE_MODELS = ["z-ai/glm-5.3:free", "minimaxai/minimax-m2:free"];
+
+async function openRouterToolLayer(env, { system, messages, tools, maxTokens }, attempts, recordUsage) {
+  const key = await getCfgValue(env, { env: ["OPENROUTER_API_KEY"], db: ["openrouter_api_key"] });
+  if (!key) return false;
+  for (const model of OR_FREE_MODELS) {
+    try {
+      const r = await openaiCompatToolCall(env, {
+        endpoint: "https://openrouter.ai/api/v1/chat/completions",
+        apiKey: key,
+        model,
+        system, messages, tools, maxTokens,
+        extraHeaders: {
+          "HTTP-Referer": "https://ordiverith.ai",
+          "X-Title": "ORDIVERITH C-Suite",
+        },
+      });
+      if (r.message) {
+        if (recordUsage) await recordUsage(env, model, r.tokens, false, 0, `ms=${r.ms}`).catch(() => {});
+        return r;
+      }
+      attempts.push(`openrouter/${model}: ตอบกลับว่าง`);
+    } catch (err) {
+      attempts.push(`openrouter/${model}: ${String(err.message).slice(0, 90)}`);
+      // 402/429 = โควตา :free หมด → หยุดยิงเปล่ารอบนี้
+      if (err.status === 402 || err.status === 429) break;
+    }
+  }
+  return false;
+}
+
+export { zaiToolLayer, openRouterToolLayer, ZAI_MODELS, OR_FREE_MODELS };

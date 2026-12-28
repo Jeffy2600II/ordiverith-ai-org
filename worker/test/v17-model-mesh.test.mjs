@@ -1,0 +1,46 @@
+// test/v17-model-mesh.test.mjs — ชุดทดสอบชั้นโมเดลสำรอง T5/T6 (ระยะ 2D)
+// เกณฑ์จากรายงาน v17: "งานที่เคยค้างรอโควตา เสร็จภายในงบเวลาเดิม · audit แสดง T5/T6 รับงานจริง"
+//   (การพิสูจน์สุดท้ายต้องใส่ key จริง — ชุดนี้ตรวจว่า "โครงสร้างพร้อมใช้ทันทีที่ใส่ key")
+import { readFileSync } from "node:fs";
+
+const PASS = [], FAIL = [];
+const ok = (name, cond, detail = "") => (cond ? PASS : FAIL).push(name + (detail ? ` — ${detail}` : ""));
+
+// ═══ 1) openaiCompat.js: key อ่านได้จาก 2 แหล่ง (secret + config) ═══
+const compat = readFileSync(new URL("../src/tools/providers-extra.js", import.meta.url), "utf8");
+ok("T5 Z.ai: อ่าน key จาก secret ZAI_API_KEY หรือ config zai_api_key", compat.includes('env: ["ZAI_API_KEY"], db: ["zai_api_key"]'));
+ok("T6 OpenRouter: อ่าน key จาก secret หรือ config openrouter_api_key", compat.includes('env: ["OPENROUTER_API_KEY"], db: ["openrouter_api_key"]'));
+ok("ไม่มี key = return false ผ่านเงียบ (ระบบหลักไม่พึ่งพอ)", /if \(!key\) return false;/.test(compat) && (compat.match(/if \(!key\) return false;/g) || []).length === 2);
+ok("Z.ai endpoint ถูก (api.z.ai/api/paas/v4)", compat.includes("https://api.z.ai/api/paas/v4/chat/completions"));
+ok("OpenRouter endpoint ถูก + ส่ง HTTP-Referer/X-Title", compat.includes("https://openrouter.ai/api/v1/chat/completions") && compat.includes("X-Title"));
+ok("T5 โมเดล GLM Flash (ฟรีถาวร)", compat.includes("glm-4.5-flash"));
+ok("T6 โมเดล :free", compat.includes(":free"));
+
+// ═══ 2) เสียบต่อท้าย toolChat ถูกลำดับ (workers-ai → groq → zai → openrouter) ═══
+const models = readFileSync(new URL("../src/mesh/mesh.js", import.meta.url), "utf8");
+const zaiPos = models.indexOf("zaiToolLayer(env");
+const orPos = models.indexOf("openRouterToolLayer(env");
+const groqSecPos = models.indexOf("ชั้น T5/T6 (v16 P2-1)");
+ok("models.js: เรียก zaiToolLayer และ openRouterToolLayer", zaiPos > 0 && orPos > zaiPos);
+ok("models.js: T5/T6 อยู่หลัง Groq (ลำดับ failover ถูก)", groqSecPos > 0 && zaiPos > groqSecPos);
+ok("T5/T6 คืน message รูปร่างเดียวกับชั้นอื่น (message, model, tokens, cached)", compat.includes("return { message, model, tokens, cached: 0, ms:") || compat.includes("message, model, tokens, cached"));
+
+// ═══ 3) OpenRouter: 402/429 = หยุดยิงเปล่า (โควตา :free หมด) ═══
+ok("T6: เจอ 402/429 → break ไม่ยิงโมเดลถัดไปเปล่า ๆ", /err\.status === 402 \|\| err\.status === 429\) break/.test(compat));
+
+// ═══ 4) /status แสดงสถานะชั้นสำรอง + บอกวิธีใส่ key ═══
+const idx = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
+ok("/status: แสดง Z.ai พร้อม/ยังไม่ใส่ key", idx.includes("Z.ai GLM Flash พร้อม") && idx.includes("zai_api_key"));
+ok("/status: แสดง OpenRouter พร้อม/ยังไม่ใส่ key", idx.includes("OpenRouter :free พร้อม") && idx.includes("openrouter_api_key"));
+ok("/status: ลำดับโมเดลตรงโค้ดจริง (workers-ai → groq → zai → openrouter)", idx.includes("workers-ai → groq → zai → openrouter"));
+ok("/status: อ่าน key จากทั้ง secret และ config (เหมือน layer จริง)", idx.includes("env.ZAI_API_KEY || cfg.zai_api_key") && idx.includes("env.OPENROUTER_API_KEY || cfg.openrouter_api_key"));
+
+// ═══ 5) audit: การใช้ T5/T6 ถูกบันทึก (recordUsage ส่ง ms= จริง) ═══
+ok("T5/T6: บันทึก usage ผ่าน recordUsage (เห็นใน audit เหมือนชั้นอื่น)", compat.includes("recordUsage(env, model, r.tokens, false, 0, `ms=${r.ms}`)"));
+
+// ═══ สรุป ═══
+console.log("");
+for (const p of PASS) console.log(`✅ ${p}`);
+for (const f of FAIL) console.log(`❌ ${f}`);
+console.log(`\nผ่าน ${PASS.length}/${PASS.length + FAIL.length}`);
+process.exit(FAIL.length ? 1 : 0);

@@ -13,7 +13,18 @@ binding = "KV"
 id = "945a2e596aaa496b833d490c3842b923"
 
 [triggers]
-crons = ["*/5 * * * *"]
+# v15: ตัวขับหลักคือ SchedulerDO (ปลุกตามงานจริง) — cron เหลือเป็น safety net ทุก 30 นาที
+#   (กัน DO หลับถาวร/โควตาหมด ไม่ใช่ตัวขับเคลื่อนหลักอีกต่อไป)
+crons = ["*/30 * * * *"]
+
+# v15 Self-Scheduling Core: Durable Object ตัวจับเวลา (SQLite backend — ตัวเดียวที่แพลนฟรีให้)
+[[durable_objects.bindings]]
+name = "SCHEDULER"
+class_name = "SchedulerDO"
+
+[[migrations]]
+tag = "v15_scheduler_do"
+new_sqlite_classes = ["SchedulerDO"]
 
 # Secrets (ตั้งด้วย wrangler secret put ห้ามใส่ในไฟล์นี้):
 #   GROQ_API_KEY, GROQ_API_KEY_2, DISCORD_BOT_TOKEN, DISCORD_PUBLIC_KEY, INTERNAL_SECRET,
