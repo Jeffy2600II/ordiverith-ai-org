@@ -30,7 +30,8 @@ ok("snapshot: มีครบทุกชั้น (workers-ai, groq)", snapEmpt
 
 // ═══ 3) loop.js: คิวถึงเวลารีเซ็ตจริง + ข้อความบอกเวลาจริง ═══
 ok("ใช้ meshCoolingSnapshot หาเวลาตื่นจริง (ไม่ใช่ cd_* สั้นสุดแบบเดิม)", loopSrc.includes("meshCoolingSnapshot(env)"));
-ok("ตัด cap 30 นาทีออก — รอได้ถึง 24 ชม. (โควตารายวัน)", loopSrc.includes("24 * 3600e3") && !loopSrc.includes("30 * 60e3"));
+ok("ตัด cap 30 นาทีออก — รอได้ถึง 24 ชม. (โควตารายวัน)", loopSrc.includes("24 * 3600e3"));
+ok("v18: งานอัตโนมัติไม่ retry ถี่กว่า 30 นาที (แยกจากงานผู้ใช้ 60 วิ)", loopSrc.includes('const isUserTask = task.source === "owner" || task.source === "member"') && loopSrc.includes("30 * 60e3"));
 ok("ไม่มี floor 60 วิ บังคับอีกต่อไป (เหลือแค่ buffer ปลอดภัย)", !/Math\.max\(\.\.\.ends - Date\.now\(\) \+ 5e3, 60e3\)/.test(loopSrc));
 ok("ข้อความ >45 นาที = บอก 'โควตารายวันหมด' + เวลาไทยจริง", loopSrc.includes("โควตาโมเดลฟรีรายวันหมดแล้ว") && loopSrc.includes("Asia/Bangkok"));
 ok("ข้อความรายวันมีทางแก้ถาวร (ใส่ key Z.ai)", loopSrc.includes("zai_api_key"));
@@ -40,14 +41,20 @@ ok("ยังบอกว่าชั้นไหนพักอยู่ (cooli
 
 // ═══ 4) ทดสอบการคำนวณเวลาจริง (จำลองสถานการณ์ 2 แบบ) ═══
 const fmtWait = (nextOpenAt) => {
-  // จำลองสูตรใหม่จาก loop.js
+  // จำลองสูตรเดิม (งานผู้ใช้) จาก loop.js — floor 60 วิ
   return Math.min(Math.max(nextOpenAt - Date.now() + 20e3, 60e3), 24 * 3600e3);
+};
+const fmtWaitAuto = (nextOpenAt) => {
+  // v18: งานอัตโนมัติ floor 30 นาที — กันวงจร retry ทั้งวัน
+  return Math.min(Math.max(nextOpenAt - Date.now() + 20e3, 30 * 60e3), 24 * 3600e3);
 };
 const untilDaily = Date.now() + 8 * 3600e3; // โควตารายวัน ตื่นอีก 8 ชม.
 const untilTpm = Date.now() + 4 * 60e3;     // TPM ตื่นอีก 4 นาที
 ok("สูตรใหม่: รายวัน 8 ชม. → คิว 8 ชม. จริง (เดิมโดน cap เหลือ 30 นาที)", fmtWait(untilDaily) > 7.9 * 3600e3);
 ok("สูตรใหม่: TPM 4 นาที → คิว ~4 นาที (ไม่ยืดเกินจำเป็น)", Math.abs(fmtWait(untilTpm) - 4.33 * 60e3) < 30e3);
 ok("แยกแยะข้อความ: >45 นาที = รายวัน (isDaily)", /isDaily = nextOpenMs > 45 \* 60e3/.test(loopSrc));
+ok("v18: งานอัตโนมัติรีเซ็ตใน 4 นาที → ยังรอ 30 นาที (กัน retry ถี่)", fmtWaitAuto(untilTpm) >= 30 * 60e3 - 1000);
+ok("v18: งานอัตโนมัติรายวัน 8 ชม. → รอ 8 ชม. จริง", fmtWaitAuto(untilDaily) > 7.9 * 3600e3);
 
 // ═══ 5) index.js: /internal/task ส่ง queue_text ผ่านด่าน + สถานะ queued ═══
 ok("status 'queued' แยกจาก 'pending'", idxSrc.includes('result.queued_for_reset ? "queued" : "pending"'));

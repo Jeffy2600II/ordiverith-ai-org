@@ -57,10 +57,12 @@ async function openaiCompatToolCall(env, { endpoint, apiKey, model, system, mess
   return { message, model, tokens, cached: 0, ms: Date.now() - t0, body: j };
 }
 
-// ── ชั้น T5: Z.ai GLM Flash (ฟรีถาวร — ทดสอบ tool calling จริงก่อนใช้) ──
+// ── ชั้น T0 (v18): Z.ai GLM Flash (ฟรีถาวร — tool calling ทดสอบจริงแล้ว 28 ธ.ค. 2026) ──
 const ZAI_MODELS = ["glm-4.5-flash", "glm-4.7-flash"];
+let ZAI_PAUSE_UNTIL = 0; // 429/1305 = บริการหนาแน่น → พักชั่วคราวไม่ยิงซ้ำทุก call
 
 async function zaiToolLayer(env, { system, messages, tools, maxTokens }, attempts, recordUsage) {
+  if (Date.now() < ZAI_PAUSE_UNTIL) return false; // v18: หลีกบริการที่กำลังหนาแน่น (กัน latency สะสม)
   const key = await getCfgValue(env, { env: ["ZAI_API_KEY"], db: ["zai_api_key"] });
   if (!key) return false;
   for (const model of ZAI_MODELS) {
@@ -78,6 +80,11 @@ async function zaiToolLayer(env, { system, messages, tools, maxTokens }, attempt
       attempts.push(`zai/${model}: ตอบกลับว่าง`);
     } catch (err) {
       attempts.push(`zai/${model}: ${String(err.message).slice(0, 90)}`);
+      // 429 (รวม 1302/1305 ของ Z.ai) = โควตา/บริการหนาแน่น → พักทั้งชั้น 5 นาที ไม่ยิงซ้ำเปล่า
+      if (err.status === 429) {
+        ZAI_PAUSE_UNTIL = Date.now() + 5 * 60e3;
+        break;
+      }
     }
   }
   return false;

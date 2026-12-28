@@ -13,9 +13,9 @@ binding = "KV"
 id = "945a2e596aaa496b833d490c3842b923"
 
 [triggers]
-# v15: ตัวขับหลักคือ SchedulerDO (ปลุกตามงานจริง) — cron เหลือเป็น safety net ทุก 30 นาที
-#   (กัน DO หลับถาวร/โควตาหมด ไม่ใช่ตัวขับเคลื่อนหลักอีกต่อไป)
-crons = ["*/30 * * * *"]
+# v15/v18: ตัวขับหลักคือ SchedulerDO (ปลุกตามงานจริง + แผนงาน) — cron เหลือเป็น safety net รายชั่วโมง
+#   (เดิม */30 = 48 ครั้ง/วัน แม้ไม่มีงาน — v18 ลดเหลือรายชั่วโมงตามแผนลดการปลุก)
+crons = ["0 * * * *"]
 
 # v15 Self-Scheduling Core: Durable Object ตัวจับเวลา (SQLite backend — ตัวเดียวที่แพลนฟรีให้)
 [[durable_objects.bindings]]

@@ -16,13 +16,15 @@ ok("OpenRouter endpoint ถูก + ส่ง HTTP-Referer/X-Title", compat.incl
 ok("T5 โมเดล GLM Flash (ฟรีถาวร)", compat.includes("glm-4.5-flash"));
 ok("T6 โมเดล :free", compat.includes(":free"));
 
-// ═══ 2) เสียบต่อท้าย toolChat ถูกลำดับ (workers-ai → groq → zai → openrouter) ═══
+// ═══ 2) ลำดับชั้นโมเดล v18: zai → workers-ai → groq → openrouter ═══
 const models = readFileSync(new URL("../src/mesh/mesh.js", import.meta.url), "utf8");
 const zaiPos = models.indexOf("zaiToolLayer(env");
 const orPos = models.indexOf("openRouterToolLayer(env");
-const groqSecPos = models.indexOf("ชั้น T5/T6 (v16 P2-1)");
-ok("models.js: เรียก zaiToolLayer และ openRouterToolLayer", zaiPos > 0 && orPos > zaiPos);
-ok("models.js: T5/T6 อยู่หลัง Groq (ลำดับ failover ถูก)", groqSecPos > 0 && zaiPos > groqSecPos);
+const waiPos = models.indexOf("ชั้น T1/T2: Workers AI");
+const groqPos = models.indexOf("ชั้น T3/T4: Groq");
+ok("v18: Z.ai เป็นชั้นแรก (T0) ก่อน Workers AI", zaiPos > 0 && zaiPos < waiPos);
+ok("v18: Groq อยู่หลัง Workers AI (T3/T4) — ลดบทบาทเป็นชั้นสำรอง", groqPos > waiPos);
+ok("v18: OpenRouter อยู่ท้ายสุด", orPos > groqPos);
 ok("T5/T6 คืน message รูปร่างเดียวกับชั้นอื่น (message, model, tokens, cached)", compat.includes("return { message, model, tokens, cached: 0, ms:") || compat.includes("message, model, tokens, cached"));
 
 // ═══ 3) OpenRouter: 402/429 = หยุดยิงเปล่า (โควตา :free หมด) ═══
@@ -32,11 +34,15 @@ ok("T6: เจอ 402/429 → break ไม่ยิงโมเดลถัด�
 const idx = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
 ok("/status: แสดง Z.ai พร้อม/ยังไม่ใส่ key", idx.includes("Z.ai GLM Flash พร้อม") && idx.includes("zai_api_key"));
 ok("/status: แสดง OpenRouter พร้อม/ยังไม่ใส่ key", idx.includes("OpenRouter :free พร้อม") && idx.includes("openrouter_api_key"));
-ok("/status: ลำดับโมเดลตรงโค้ดจริง (workers-ai → groq → zai → openrouter)", idx.includes("workers-ai → groq → zai → openrouter"));
+ok("/status: ลำดับโมเดลตรงโค้ดจริง v18 (zai → workers-ai → groq → openrouter)", idx.includes("zai → workers-ai → groq → openrouter"));
 ok("/status: อ่าน key จากทั้ง secret และ config (เหมือน layer จริง)", idx.includes("env.ZAI_API_KEY || cfg.zai_api_key") && idx.includes("env.OPENROUTER_API_KEY || cfg.openrouter_api_key"));
 
 // ═══ 5) audit: การใช้ T5/T6 ถูกบันทึก (recordUsage ส่ง ms= จริง) ═══
 ok("T5/T6: บันทึก usage ผ่าน recordUsage (เห็นใน audit เหมือนชั้นอื่น)", compat.includes("recordUsage(env, model, r.tokens, false, 0, `ms=${r.ms}`)"));
+ok("v18: Z.ai เจอ 429 → พักชั้น 5 นาที ไม่ยิงซ้ำทุก call", compat.includes("ZAI_PAUSE_UNTIL") && compat.includes("err.status === 429"));
+ok("v18: ตรวจงบก่อนเรียก zai/workers-ai/groq (canSpend)", models.includes('canSpend(env, "zai")') && models.includes('canSpend(env, "workers-ai")') && models.includes('canSpend(env, "groq")'));
+ok("v18: บันทึกบัญชีโควตาทุกการเรียก (recordQuota ใน recordUsage)", models.includes("recordQuota(env, providerOf(modelName)"));
+ok("v18: จำกัด probe จริง 4 ครั้ง/วัน", models.includes("PROBE_CAP = 4") && models.includes("probeCapped"));
 
 // ═══ สรุป ═══
 console.log("");

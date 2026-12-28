@@ -42,7 +42,7 @@ ok("3B: กันซ้ำครั้งเดียว/สัปดาห์ (
 const panelSrc = readFileSync(new URL("../../src/ops/panel.js", import.meta.url), "utf8");
 ok("3C: section สุขภาพตาข่ายโมเดล (p50/p95/429/cached)", panelSrc.includes("สุขภาพตาข่ายโมเดล") && panelSrc.includes("meshHealth"));
 ok("3C: สถานะชั้นสำรอง Z.ai/OpenRouter บนแดชบอร์ด", panelSrc.includes("ชั้นสำรอง Z.ai / OpenRouter"));
-ok("3C: ลำดับชั้นตรงโค้ดจริง (workers-ai → groq → zai → openrouter)", panelSrc.includes("workers-ai → groq → zai → openrouter"));
+ok("3C: ลำดับชั้นตรงโค้ดจริง v18 (zai → workers-ai → groq → openrouter)", panelSrc.includes("zai → workers-ai → groq → openrouter"));
 ok("3C: แสดงรายงานเรียนรู้ล่าสุดจาก KV", panelSrc.includes("v17:learning:reports") && panelSrc.includes("รายงานเรียนรู้ล่าสุด"));
 ok("3C: ไทยล้วน อ่านอย่างเดียว รีเฟรช 15 วิ (เดิมคงไว้)", panelSrc.includes('content="15"') && panelSrc.includes("lang=\"th\""));
 

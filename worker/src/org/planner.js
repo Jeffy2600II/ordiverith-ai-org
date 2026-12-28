@@ -1,0 +1,224 @@
+// worker/src/org/planner.js — v18 Self-Planning Core: Planner + Work Session
+// ═══════════════════════════════════════════════════════════════════════════
+// แบบแผน v18 (รายงานข้อ 7.3): เปลี่ยนจาก "ตื่นตามตารางตายตัว 9-12 รอบ/วัน" เป็น
+//   "AI วางแผนเองวันละครั้ง → ระบบปลุกเฉพาะช่วงที่วางไว้" โดยแต่ละช่วงมีเงื่อนไขความสำเร็จ
+// โหมด (agent_config.autonomy_mode):
+//   legacy = ระบบเดิมทั้งหมด (ค่าเริ่มต้น — ไม่เปลี่ยนพฤติกรรมจนกว่าเจ้าของจะสั่ง)
+//   shadow = สร้างแผนทุกวันแต่ยังไม่สั่งทำงาน (ใช้ตรวจคุณภาพแผนก่อนเปิดจริง)
+//   plan    = สร้างแผน + ปลุกทำงานตามแผน (งานอัตโนมัติเดิมถูกลดเหลือรายสัปดาห์)
+// ที่เก็บ: ตาราง agent_plans (migration 0010) — ถ้ายังไม่ได้ติดตั้ง จะเก็บใน
+//   agent_config คีย์ plan_<วันที่> (JSON array) เพื่อให้ทำงานได้ทันที
+// ═══════════════════════════════════════════════════════════════════════════
+import { sb, getConfig, setConfig, audit } from "../data/store.js";
+import { processTask } from "../conversation/loop.js";
+import { autoBudgetLeft } from "../ops/quota.js";
+
+const ROLES = new Set(["ceo", "coo", "cto", "cmo", "chro"]);
+const MAX_SESSIONS = 4;
+
+// เวลาไทย (ICT = UTC+7) → เวลา UTC สำหรับเก็บใน slot_time
+function ictToUtc(hhmm) {
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(hhmm ?? ""));
+  if (!m) return null;
+  const h = (Number(m[1]) - 7 + 24) % 24;
+  return `${String(h).padStart(2, "0")}:${m[2]}`;
+}
+
+// ── กล่องด่านคุณภาพแผน: รับ JSON/ข้อความจากโมเดล → เฉพาะ session ที่ผ่านเกณฑ์ ──
+function normalizePlan(input) {
+  let raw = input;
+  if (typeof raw === "string") {
+    const i = raw.indexOf("{");
+    const j = raw.lastIndexOf("}");
+    if (i >= 0 && j > i) {
+      try { raw = JSON.parse(raw.slice(i, j + 1)); } catch { raw = null; }
+    } else raw = null;
+  }
+  const arr = Array.isArray(raw?.sessions) ? raw.sessions : Array.isArray(raw) ? raw : null;
+  if (!arr) return [];
+  const out = [];
+  for (const s of arr.slice(0, MAX_SESSIONS)) {
+    const role = String(s?.role ?? "").toLowerCase();
+    const goal = String(s?.goal ?? "").trim();
+    const done = String(s?.done_condition ?? s?.doneCondition ?? "").trim();
+    const slot = ictToUtc(s?.slot);
+    const maxCalls = Math.max(2, Math.min(12, Number(s?.max_calls) || 8));
+    if (!ROLES.has(role) || goal.length < 10 || done.length < 5 || !slot) continue;
+    out.push({ role, goal: goal.slice(0, 600), done_condition: done.slice(0, 400), slot_time: slot, max_calls: maxCalls });
+  }
+  out.sort((a, b) => a.slot_time.localeCompare(b.slot_time));
+  const spaced = [];
+  for (const s of out) {
+    if (spaced.length) {
+      const [h1, m1] = spaced[spaced.length - 1].slot_time.split(":").map(Number);
+      const [h2, m2] = s.slot_time.split(":").map(Number);
+      if ((h2 * 60 + m2) - (h1 * 60 + m1) < 60) continue; // แต่ละช่วงห่างกัน ≥ 60 นาที
+    }
+    spaced.push(s);
+  }
+  return spaced;
+}
+
+// แผนสำรอง (ใช้เมื่อโมเดลสร้างแผนไม่ได้) — งานประจำวันที่ระบบเดิมทำอยู่แล้ว 3 ช่วง
+function defaultPlan() {
+  return [
+    { role: "cto", goal: "ตรวจสุขภาพระบบจาก audit 7 วัน: หา error ซ้ำ งานค้าง และชั้นโมเดลที่ล้มเหลวบ่อย แล้วสรุปปัญหาที่ควรแก้ก่อน", done_condition: "มีรายงานสุขภาพ 1 ฉบับ และงานแก้ไขถูกสร้างในคิวหรือระบุเหตุผลว่าไม่จำเป็น", slot_time: "03:00", max_calls: 8 },
+    { role: "coo", goal: "ตรวจความคืบหน้าโครงการทั้งหมด ไล่งานที่หยุดนิ่ง และเสนอก้าวต่อไปของแต่ละโครงการ", done_condition: "ทุกโครงการมีสถานะที่ตรงความจริง และมีงานเดินหน้าหรือเหตุผลชัดเจนว่าทำไม่ได้", slot_time: "07:00", max_calls: 8 },
+    { role: "ceo", goal: "สรุปประจำวัน: ทีมทำอะไร โครงการไหนเดินหน้าหรือติดขัด และแผนที่เหลือของวัน", done_condition: "มีสรุปวันนี้ 1 ฉบับ พร้อมแผนวันถัดไปที่เขียนไว้ในความจำกลาง", slot_time: "12:00", max_calls: 8 },
+  ];
+}
+
+// สรุปสถานะโครงการ (ไม่เรียกโมเดล — อ่านจาก DB ตรง ๆ)
+async function initiativesSnapshot(env) {
+  const rows = (await sb(env, "GET", "agent_initiatives?order=updated_at.desc&limit=12&select=id,title,status,owner_role,tasks").catch(() => [])) ?? [];
+  if (!rows.length) return "ยังไม่มีโครงการในระบบ";
+  const st = { proposed: "รอพิจารณา", active: "เดินหน้า", paused: "พัก", done: "เสร็จ", dropped: "ยกเลิก" };
+  return rows.map((r) => {
+    const tasks = Array.isArray(r.tasks) ? r.tasks : [];
+    const doneN = tasks.filter((t) => t?.status === "done").length;
+    return `#${r.id} [${st[r.status] ?? r.status}][เจ้าของ ${String(r.owner_role).toUpperCase()}] ${r.title}${tasks.length ? ` — งาน ${doneN}/${tasks.length} เสร็จ` : ""}`;
+  }).join("\n");
+}
+
+// ── ที่เก็บแผน: ตารางก่อน ถ้าไม่มีใช้ config ──
+let TABLE_OK = null;
+async function plansTable(env) {
+  if (TABLE_OK !== null) return TABLE_OK;
+  try {
+    await sb(env, "GET", "agent_plans?select=id&limit=1");
+    TABLE_OK = true;
+  } catch { TABLE_OK = false; }
+  return TABLE_OK;
+}
+async function readPlans(env, date) {
+  if (await plansTable(env)) {
+    return (await sb(env, "GET", `agent_plans?plan_date=eq.${date}&select=*&order=slot_time.asc`).catch(() => [])) ?? [];
+  }
+  const cfg = await getConfig(env).catch(() => ({}));
+  try { return JSON.parse(cfg?.[`plan_${date}`] || "[]"); } catch { return []; }
+}
+async function writePlans(env, date, plans) {
+  const cfg = await getConfig(env).catch(() => ({}));
+  const next = { ...cfg, [`plan_${date}`]: JSON.stringify(plans) };
+  await setConfig(env, `plan_${date}`, JSON.stringify(plans));
+  return next;
+}
+
+// ── สร้างแผนวันนี้ (1 ครั้ง/วัน) ──
+async function ensureDailyPlan(env, now = new Date()) {
+  const cfg = await getConfig(env).catch(() => ({}));
+  const mode = cfg.autonomy_mode || "legacy";
+  if (mode === "legacy") return { mode, created: 0 };
+  const date = now.toISOString().slice(0, 10);
+  const existing = await readPlans(env, date);
+  if (existing.length) return { mode, created: 0 };
+
+  let sessions = [];
+  let source = "ai";
+  try {
+    const { chatModel } = await import("../mesh/mesh.js");
+    const snapshot = await initiativesSnapshot(env);
+    const prompt = [
+      "สร้างแผนงานวันนี้ให้ทีม AI ของบริษัท (2-4 ช่วง ห่างกันอย่างน้อย 60 นาที ไม่รวมช่วง 23:00-08:00 น.)",
+      "แต่ละช่วงต้องมี: role (ceo/coo/cto/cmo/chro), goal (เป้าหมายที่ทำได้จริง), done_condition (เงื่อนไขความสำเร็จที่ตรวจสอบได้), slot (เวลาไทย HH:MM), max_calls (จำนวนครั้งเรียกโมเดลสูงสุด 2-12)",
+      'ตอบเฉพาะ JSON รูป {"sessions":[...]} ห้ามมีข้อความอื่น',
+      `สถานะโครงการล่าสุด:\n${snapshot}`,
+    ].join("\n");
+    const r = await chatModel(env, {
+      system: "คุณคือ Planner ของทีม AI บริษัท สร้างแผนงานที่ทำได้จริงและตรวจสอบได้ ตอบเป็น JSON เท่านั้น",
+      messages: [{ role: "user", content: prompt }],
+      maxTokens: 1200,
+    });
+    sessions = normalizePlan(r?.text ?? r);
+  } catch (e) {
+    source = "fallback";
+  }
+  if (!sessions.length) {
+    sessions = defaultPlan();
+    source = "fallback";
+  }
+
+  if (await plansTable(env)) {
+    for (const s of sessions) {
+      await sb(env, "POST", "agent_plans", { plan_date: date, ...s }, "return=minimal").catch(() => {});
+    }
+  } else {
+    await writePlans(env, date, sessions.map((s) => ({ ...s, id: `${date}-${s.slot_time}`, status: "planned", result: null })));
+  }
+  await audit(env, "system", "v18:plan_created", { date, sessions: sessions.length, source }, true,
+    `สร้างแผน ${sessions.length} ช่วง (${source})`).catch(() => {});
+  return { mode, created: sessions.length, source };
+}
+
+// ── ทำงานตามแผน: 1 session ต่อรอบ (WIP=1) ──
+async function runDuePlanSessions(env, now = new Date()) {
+  const cfg = await getConfig(env).catch(() => ({}));
+  const mode = cfg.autonomy_mode || "legacy";
+  if (mode !== "plan") return { mode, ran: 0 };
+  const date = now.toISOString().slice(0, 10);
+  const hhmm = now.toISOString().slice(11, 16);
+  const plans = await readPlans(env, date);
+  const due = plans.filter((p) => p.status === "planned" && p.slot_time && p.slot_time <= hhmm)
+    .sort((a, b) => String(a.slot_time).localeCompare(String(b.slot_time)))[0];
+  if (!due) return { mode, ran: 0 };
+
+  // claim (กันทำซ้ำระหว่าง isolate)
+  if (await plansTable(env)) {
+    const claimed = (await sb(env, "PATCH", `agent_plans?id=eq.${due.id}&status=eq.planned`, { status: "running" }, "return=representation").catch(() => null))?.[0];
+    if (!claimed) return { mode, ran: 0 };
+  } else {
+    const all = await readPlans(env, date);
+    const target = all.find((p) => p.id === due.id);
+    if (!target || target.status !== "planned") return { mode, ran: 0 };
+    target.status = "running";
+    await writePlans(env, date, all);
+  }
+
+  // ด่านงบ: งานอัตโนมัติห้ามใช้โควตาเกินส่วนของตัวเอง (เก็บไว้ให้ผู้ใช้)
+  const budget = await autoBudgetLeft(env);
+  if (!budget.ok) {
+    await setPlanStatus(env, date, due, "planned", `พักไว้: งบงานอัตโนมัติวันนี้หมด (${budget.used}/${budget.cap})`);
+    return { mode, ran: 0, deferred: true };
+  }
+
+  const created = (await sb(env, "POST", "agent_tasks", {
+    role: due.role,
+    goal: `${due.goal}\n\nเงื่อนไขความสำเร็จ (ต้องทำให้ได้): ${due.done_condition}`,
+    source: "plan",
+  }, "return=representation").catch(() => null))?.[0];
+  if (!created) {
+    await setPlanStatus(env, date, due, "planned");
+    return { mode, ran: 0 };
+  }
+  const r = await processTask(env, created.id, { budgetMs: 45e3 }).catch((e) => ({ done: false, error: String(e.message ?? e) }));
+  const status = r?.done ? "done" : "failed";
+  await setPlanStatus(env, date, due, status, String(r?.text ?? r?.error ?? "").slice(0, 600));
+  await audit(env, due.role, "v18:plan_session", { plan_id: due.id, status }, status === "done",
+    `session ${due.slot_time} ${status}`).catch(() => {});
+  return { mode, ran: 1, status };
+}
+
+async function setPlanStatus(env, date, row, status, result) {
+  if (await plansTable(env)) {
+    await sb(env, "PATCH", `agent_plans?id=eq.${row.id}`, { status, ...(result ? { result } : {}) }, "return=minimal").catch(() => {});
+    return;
+  }
+  const all = await readPlans(env, date);
+  const target = all.find((p) => p.id === row.id);
+  if (target) {
+    target.status = status;
+    if (result) target.result = result;
+    await writePlans(env, date, all);
+  }
+}
+
+// แผนวันนี้ที่ยังไม่ทำ — สำหรับ scheduler-peek
+async function pendingPlans(env, now = new Date()) {
+  const cfg = await getConfig(env).catch(() => ({}));
+  if ((cfg.autonomy_mode || "legacy") === "legacy") return [];
+  const date = now.toISOString().slice(0, 10);
+  const plans = await readPlans(env, date);
+  return plans.filter((p) => p.status === "planned" && p.slot_time).slice(0, 5);
+}
+
+export { normalizePlan, defaultPlan, ensureDailyPlan, runDuePlanSessions, pendingPlans, ictToUtc };

@@ -66,28 +66,23 @@ async function handleInternal(request, env, ctx, url) {
   }
 
 
-  // ─── v15 Self-Scheduling Core: DO ถาม "ตื่นครั้งถัดไปเมื่อไหร่" (งาน pending ใกล้สุด + ตารางประจำ) ───
-  //   DO ไม่ถือ SUPABASE_KEY — ถาม worker หลักผ่านที่นี่ (1 query เบา สั่งจาก DO ทุกครั้งที่ wake)
+  // ─── v15/v18 Self-Scheduling Core: DO ถาม "ตื่นครั้งถัดไปเมื่อไหร่" ───
+  //   v18 (รายงานข้อ 5.2): เลิกจำกัด nextTaskAt ที่ now+60s — เดิมทำให้ DO ตื่นราว 1,440 ครั้ง/วัน
+  //   · งานผู้ใช้ที่ถึงเวลา → ปลุกทันที · งานอัตโนมัติ → ห่างกันอย่างน้อย 30 นาที
+  //   · งานที่ยังไม่ถึงเวลา → ปลุกเมื่อถึงเวลานั้นจริง ๆ · แผนงาน → ปลุกตาม slot
   if (url.pathname === "/internal/scheduler-peek") {
     try {
-      const [pending, hbRow] = await Promise.all([
-        sb(env, "GET", "agent_tasks?status=eq.open&or=(locked_until.is.null,locked_until.lt." + encodeURIComponent(new Date().toISOString()) + ")&not_before=not.is.null&select=not_before&order=not_before.asc&limit=1").catch(() => []),
-        sb(env, "GET", "agent_config?key=eq.hb_last_ceo_heartbeat&select=value&limit=1").catch(() => []),
+      const { computeNextWake } = await import("./ops/wake.js");
+      const { pendingPlans } = await import("./org/planner.js");
+      const now = new Date();
+      const [tasks, plans] = await Promise.all([
+        sb(env, "GET", "agent_tasks?status=eq.open&order=not_before.asc&limit=30&select=not_before,locked_until,source").catch(() => []),
+        pendingPlans(env, now).catch(() => []),
       ]);
-      // งาน open ที่ยังไม่ถึงเวลา ที่ใกล้สุด
-      let nextTaskAt = null;
-      const nowIso = new Date().toISOString();
-      const allPending = (await sb(env, "GET", "agent_tasks?status=eq.open&order=not_before.asc&limit=20&select=not_before,locked_until").catch(() => [])) ?? [];
-      const usable = allPending.filter((r) => !r.locked_until || r.locked_until < nowIso);
-      if (usable.length) {
-        const t = usable.map((r) => Date.parse(r.not_before ?? r.locked_until ?? nowIso)).filter(Number.isFinite);
-        if (t.length) nextTaskAt = new Date(Math.min(...t, Date.now() + 60e3)).toISOString(); // ไม่ย้อนอดีต
-      }
-      // ตารางประจำ: heartbeat รอบถัดไป (ประมาณทุกชั่วโมงตาม HEARTBEATS — ใช้เวลาตื่นขอบ MAX_GAP ของ DO คุมอยู่แล้ว
-      //   จึงคืนแค่กรณีรู้จริง ไม่งั้น null)
+      const nextTaskAt = computeNextWake({ tasks: tasks ?? [], plans: plans ?? [], nowMs: now.getTime() });
       return Response.json({ nextTaskAt, regularAt: null });
     } catch (e) {
-      return Response.json({ error: String(e.message).slice(0, 120) }, { status: 200 }); // DO จะใช้ขอบ MAX_GAP เอง
+      return Response.json({ nextTaskAt: null, regularAt: null, error: String(e.message).slice(0, 120) });
     }
   }
 
@@ -638,7 +633,15 @@ async function handleCommandCore(interaction, env, ctx) {
         // v17 2D: สถานะชั้นสำรอง T5/T6 — owner เห็นว่าต้องใส่ key ตรงไหน (ไม่มี key = ผ่านเงียบ)
         const zaiKey = env.ZAI_API_KEY || cfg.zai_api_key;
         const orKey = env.OPENROUTER_API_KEY || cfg.openrouter_api_key;
-        const backupLine = `🛡️ ชั้นสำรอง: ${zaiKey ? "✅ Z.ai GLM Flash พร้อม" : "⬜ Z.ai (ใส่ key: /setconfig zai_api_key <key> หรือ secret ZAI_API_KEY)"} · ${orKey ? "✅ OpenRouter :free พร้อม" : "⬜ OpenRouter (:free — /setconfig openrouter_api_key <key>)"}`;
+        const backupLine = `🛡️ ชั้นสำรอง: ${zaiKey ? "✅ Z.ai GLM Flash พร้อม (ชั้นหลัก v18)" : "⬜ Z.ai (ใส่ key: /setconfig zai_api_key <key> หรือ secret ZAI_API_KEY)"} · ${orKey ? "✅ OpenRouter :free พร้อม" : "⬜ OpenRouter (:free — /setconfig openrouter_api_key <key>)"}`;
+        // v18: สรุปงบโควตาวันนี้ (บัญชีจาก quota ledger / config fallback)
+        let quotaLine = "📊 งบโควตาวันนี้: ยังไม่มีข้อมูล";
+        try {
+          const { quotaSummary } = await import("./ops/quota.js");
+          const q = await quotaSummary(env);
+          const parts = Object.entries(q.byProvider).map(([p, s]) => `${p} ${s.requests}/${q.budgets[p] ?? "?"}`);
+          quotaLine = `📊 งบโควตาวันนี้: ${parts.length ? parts.join(" · ") : "ยังไม่มีการเรียก"} · งานอัตโนมัติ ${q.totalRequests}/${q.autoBudget}`;
+        } catch { /* ไม่แสดงก็ไม่กระทบ /status */ }
         // v17 hotfix: สถานะ "ชั้นไหนพัก ตื่นกี่โมง" แบบเห็นเวลาไทยจริง — owner วินิจฉัยเองได้ว่าทำไมช้า
         let coolingLine = "🟢 ทุกชั้นโมเดลพร้อมใช้งาน";
         try {
@@ -652,10 +655,11 @@ async function handleCommandCore(interaction, env, ctx) {
         } catch { /* snapshot พัง = ไม่แสดง ไม่กระทบ /status */ }
         await editOriginal(
           env, interaction.token,
-          `**🟢 สถานะระบบ ORDIVERITH AI C-Suite**\nลำดับโมเดล: workers-ai → groq → zai → openrouter (พักอัตโนมัติเมื่อโควตาหมด)\n` +
+          `**🟢 สถานะระบบ ORDIVERITH AI C-Suite**\nลำดับโมเดล (v18): zai → workers-ai → groq → openrouter (พักอัตโนมัติเมื่อโควตาหมด)\n` +
             tests.join("\n") +
             `\n${latencyLine}\n` +
             `${coolingLine}\n` +
+            `${quotaLine}\n` +
             `${backupLine}\n` +
             `${env.SUPABASE_URL && env.SUPABASE_SERVICE_KEY ? openTasks ? "✅ Supabase ตอบได้" : "⚠️ Supabase เข้าถึงไม่ได้" : "⬜ Supabase ไม่ได้ตั้งค่า"}\n${setup}\n` +
             `งานค้าง: ${openTasks?.length ?? "?"} · รออนุมัติ: ${pending?.length ?? "?"} · ข้อผิดพลาดล่าสุด: ${errors?.length ?? "?"}\nดูภาพรวมทั้งหมดได้ที่หน้าเว็บแดชบอร์ดของระบบ`

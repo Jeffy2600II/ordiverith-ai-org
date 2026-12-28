@@ -8,6 +8,7 @@
 // v7 (21 ธ.ค. 2026): เพิ่มส่วน "โครงการบริษัทขับเคลื่อนตัวเอง" + การ์ดนับ "โครงการเดินหน้า"
 import { sb, getConfig } from "../data/store.js";
 import { permissionsSummary } from "../org/permissions.js";
+import { quotaSummary } from "../ops/quota.js"; // v18: งบโควตาบนแดชบอร์ด
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const ago = (iso) => {
@@ -64,7 +65,10 @@ async function dashboardData(env) {
   const perms = await permissionsSummary(env).catch(() => ({ grants: [], denials: [] }));
   // v17 3C: สุขภาพตาข่ายโมเดล 24 ชม. (โค้ดล้วน — p50/p95/429/cached + สถานะชั้นสำรอง + รายงานเรียนรู้)
   const mesh = await meshHealth(env, cfg);
-  return { cfg, tasks, pending, meetings, auditRows, initiatives, openTasks, waitPending, errAudit, activeIni, perms, mesh };
+  // v18: งบโควตาวันนี้ + แผนงานล่าสุด (ถ้าตาราง agent_plans ยังไม่ติดตั้ง = แสดงว่าง)
+  const quota = await quotaSummary(env).catch(() => null);
+  const plans = await table(env, "agent_plans?order=id.desc&limit=6&select=id,plan_date,role,goal,slot_time,status").catch(() => []);
+  return { cfg, tasks, pending, meetings, auditRows, initiatives, openTasks, waitPending, errAudit, activeIni, perms, mesh, quota, plans };
 }
 
 // v17 3C: สถิติโมเดลจาก audit จริง (24 ชม.) + สถานะชั้นสำรอง + รายงานเรียนรู้ล่าสุดจาก KV
@@ -142,7 +146,16 @@ ${card("ความผิดพลาดล่าสุด", errAudit, errAudit
 ${card("โมเดล p50/p95 (24ชม.)", (mesh?.p50 != null ? (mesh.p50 >= 1000 ? (mesh.p50 / 1000).toFixed(1) + "s" : mesh.p50 + "ms") : "-") + " / " + (mesh?.p95 != null ? (mesh.p95 >= 1000 ? (mesh.p95 / 1000).toFixed(1) + "s" : mesh.p95 + "ms") : "-"), mesh?.p95 != null && mesh.p95 < 6000 ? "var(--ok)" : "var(--wait)")}
 ${card("โทเคนโดนแคช (24ชม.)", mesh?.cached ? mesh.cached.toLocaleString("th-TH") : "0", mesh?.cached > 0 ? "var(--ok)" : "var(--wait)")}
 </div>
-<section><h2>🛰️ สุขภาพตาข่ายโมเดล (v17) — workers-ai → groq → zai → openrouter</h2>
+<section><h2>📊 งบโควตาวันนี้ (v18 Quota Governor)</h2>
+<table><tr><th>ผู้ให้บริการ</th><th>ใช้ไป/งบ</th><th>tokens</th><th>ล้มเหลว</th></tr>
+${quota && Object.keys(quota.byProvider).length ? Object.entries(quota.byProvider).map(([p, s]) => `<tr><td>${esc(p)}</td><td>${s.requests}/${quota.budgets[p] ?? "?"}</td><td>${s.tokens.toLocaleString("th-TH")}</td><td>${s.failures}</td></tr>`).join("") : `<tr><td colspan="4" class="empty">ยังไม่มีการเรียกโมเดลวันนี้</td></tr>`}
+<tr><td><b>งานอัตโนมัติรวม</b></td><td colspan="3">${quota ? `${quota.totalRequests}/${quota.autoBudget} (เหลือ ${quota.autoLeft})` : "-"}</td></tr>
+</table></section>
+<section><h2>🗂️ แผนงานล่าสุด (v18 Self-Planning)</h2>
+${tbl(["วันที่", "ตำแหน่ง", "เวลา UTC", "สถานะ", "เป้าหมาย"], (plans || []).filter((r) => !r._err).map((r) => [esc(String(r.plan_date).slice(0, 10)), esc(r.role), esc(r.slot_time || "-"), st(r.status), esc(String(r.goal || "").slice(0, 80))]))}
+<p class="empty">เปิดใช้แผนงาน: /setconfig autonomy_mode shadow (สร้างแผนเท่านั้น) หรือ plan (ปลุกทำงานตามแผน)</p>
+</section>
+<section><h2>🛰️ สุขภาพตาข่ายโมเดล (v18) — zai → workers-ai → groq → openrouter</h2>
 <table><tr><th>ตัวชี้วัด 24 ชม.</th><th>ค่า</th><th>อ่านว่า</th></tr>
 <tr><td>การเรียกโมเดล</td><td>${mesh?.calls ?? "-"}</td><td>จำนวน call จริงจาก audit</td></tr>
 <tr><td>ล้มเหลว / จากโควตา 429</td><td>${mesh?.fails ?? "-"} / ${mesh?.rate429 ?? "-"}</td><td>${mesh && mesh.calls ? Math.round((mesh.rate429 / Math.max(mesh.fails, 1)) * 100) : 0}% ของ fail มาจากโควตา — แก้ได้ด้วยชั้นสำรอง/แคช</td></tr>

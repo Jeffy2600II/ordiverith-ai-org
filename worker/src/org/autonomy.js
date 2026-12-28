@@ -43,9 +43,9 @@ async function tick(env, now = Date.now()) {
   const cfg = await getConfig(env, true).catch((err) => (console.error("config failed:", err.message), null));
   if (!cfg) return;
 
-  // v16 (P1-1): ส่ง digest แจ้งเตือนที่ค้างคิว ทุก ~28 นาที (ก่อนหน้าต่าง dedup 60 นาทีหมด)
+  // v16 (P1-1): ส่ง digest แจ้งเตือนที่ค้างคิว — v18: cron เหลือรายชั่วโมง (นาทีที่ 0) จึงเปิดหน้าต่างต้นชั่วโมง
   //   ใส่ต้นรอบแบบไม่ block งานอื่น — digest ค้างเกิน 30 นาทีถึงส่งจริง (คุมใน flushDigest อีกชั้น)
-  if (time.getUTCMinutes() >= 28 && time.getUTCMinutes() <= 29) {
+  if (time.getUTCMinutes() <= 1) {
     await flushDigest(env).catch((err) => console.error("flushDigest failed:", err.message));
   }
 
@@ -72,6 +72,12 @@ async function tick(env, now = Date.now()) {
   await researchTick(env, time).catch((err) => console.error("research failed:", err.message));
   // v7: บริษัทไม่รองาน — โครงการ active ที่หยุดนิ่งเกิน 3 วัน ระบบเตือนเจ้าของเอง
   await pushStaleInitiatives(env).catch((err) => console.error("stale initiative push failed:", err.message));
+
+  // v18 Self-Planning: สร้างแผนวันนี้ 1 ครั้ง/วัน (08:00 ไทย) — โหมด legacy ข้ามทั้งหมด
+  if (time.getUTCHours() === 1 && time.getUTCMinutes() < 5) {
+    const { ensureDailyPlan } = await import("./planner.js");
+    await ensureDailyPlan(env, time).catch((err) => console.error("plan create failed:", err.message));
+  }
 
   // ประมวลผลงาน open (เรียง owner ก่อน — ตอบคนจริงให้เร็วที่สุด)
   // v6: งาน source='meeting' = ที่ประชุมลงมติ (ถามความเห็น 5 ตำแหน่ง) — แยกเส้นทางจากงานสนทนา
@@ -125,6 +131,14 @@ async function tick(env, now = Date.now()) {
     } else {
       await processTask(env, task.id, { budgetMs: 6e4 });
     }
+  }
+
+  // v18: ทำงานตามแผนวันนี้ (โหมด plan เท่านั้น — WIP=1 ต่อรอบ)
+  try {
+    const { runDuePlanSessions } = await import("./planner.js");
+    await runDuePlanSessions(env, time);
+  } catch (err) {
+    console.error("plan session failed:", err.message);
   }
 
   await nightlyJob(env, time).catch((err) => console.error("nightly failed:", err.message));
@@ -324,7 +338,11 @@ async function heartbeat(env, time) {
       }
     }
   } catch { /* snapshot พัง = ตัดสินใจแบบเดิม (สร้างงานตามปกติ) */ }
+  const cfgNow = await getConfig(env, true).catch(() => ({}));
+  const planMode = cfgNow.autonomy_mode === "plan"; // v18: โหมด plan ลดรอบตรวจเดิมเหลือรายสัปดาห์
   for (const hb of HEARTBEATS) {
+    // v18: งานอัตโนมัติเดิมเหลือเฉพาะรายสัปดาห์ + สรุปรายวัน (รอบตรวจรายชั่วโมงย้ายไปแผนงาน)
+    if (planMode && !["weekly_plan", "weekly_review", "weekly_learning", "daily"].includes(hb.source)) continue;
     if (!hb.hours.includes(hour) || minute >= 5) continue; // รอบตรวจสร้างเฉพาะช่วง 5 นาทีแรกของชั่วโมงนั้น
     if (hb.days && !hb.days.includes(dow)) continue;      // รอบรายสัปดาห์: เฉพาะวันที่กำหนด
 
@@ -332,7 +350,6 @@ async function heartbeat(env, time) {
     const existing = await sb(env, "GET", `agent_tasks?role=eq.${hb.role}&source=eq.${hb.source}&status=eq.open&select=id&limit=1`);
     if (existing?.length) continue;
     const hbKey = `hb_last_${hb.role}_${hb.source}`;
-    const cfgNow = await getConfig(env, true).catch(() => ({}));
     const last = cfgNow[hbKey] ? Date.parse(cfgNow[hbKey]) : 0;
     if (last && Date.now() - last < hb.minIntervalMs) continue;
 

@@ -1,5 +1,6 @@
 import { trim as _ } from "../data/text.js";
 import { getConfig, setConfig, sb, audit } from "../data/store.js";
+import { recordQuota, providerOf, canSpend } from "../ops/quota.js"; // v18 Quota Governor
 import { zaiToolLayer, openRouterToolLayer } from "../tools/providers-extra.js"; // v16 P2-1: ชั้นสำรอง Z.ai/OpenRouter
 let LIVE_CFG = {};
 
@@ -272,6 +273,8 @@ async function recordUsage(env, modelName, tokens, isErr, cached = 0, why = "") 
     try {
       await audit(env, "system", `model:${modelName}`, { tokens: tokens || 0, cached: cached || 0 }, !isErr, isErr ? `error ${why || "?"} tokens=${tokens || 0}` : `tokens=${tokens || 0}${cached ? ` cached=${cached}` : ""}${why ? ` ${why}` : ""}`);
     } catch (e) { /* บันทึกไม่ได้ไม่ให้กระทบงานหลัก */ }
+    // v18: บันทึกลงบัญชีโควตารายวันด้วย (ตัวเดียวกับที่ใช้ตรวจงบก่อนเรียก)
+    try { await recordQuota(env, providerOf(modelName), { tokens: tokens || 0, ok: !isErr }); } catch { /* ไม่กระทบงานหลัก */ }
   }
 
 
@@ -688,8 +691,29 @@ async function providersReadyCheck(env) {
     }
   };
   const toProbe = layers.filter((l) => !l.cooling && ((l.name === "workers-ai" && l.hasBinding) || (l.name === "groq" && l.anyKeyLive))).map((l) => l.name);
+
+  // v18: จำกัด probe จริงไม่เกิน 4 ครั้ง/วัน — เดิม preflight ถูกเรียก 342 ครั้ง/วัน
+  //   (ทุกครั้งคือ 1 call จริงไป Workers AI/Groq = เปลืองโควตาทั้งที่รู้ผลอยู่แล้ว)
+  const cfg = await getConfig(env).catch(() => ({}));
+  const today = new Date().toISOString().slice(0, 10);
+  const probeDay = cfg.probe_day === today ? Number(cfg.probe_count || 0) : 0;
+  const PROBE_CAP = 4;
+  if (probeDay >= PROBE_CAP) {
+    return {
+      anyReady: false,
+      layers: layers.map((l) => ({ ...l, probed: null })),
+      verdict: "ALL_DEAD_VERIFIED",
+      ms: Date.now() - t0,
+      probeCapped: true,
+    };
+  }
+
   const probed = [];
   for (const name of toProbe.slice(0, 2)) probed.push(await probe(name)); // จำกัด 2 ชั้น — งบเวลา
+  if (probed.length) {
+    await setConfig(env, "probe_day", today).catch(() => {});
+    await setConfig(env, "probe_count", probeDay + 1).catch(() => {});
+  }
   const anyReady = probed.some((p) => p.ok);
   const out = {
     anyReady,
@@ -697,7 +721,12 @@ async function providersReadyCheck(env) {
     verdict: anyReady ? "PROVIDER_READY" : "ALL_DEAD_VERIFIED",
     ms: Date.now() - t0,
   };
-  await recordUsage(env, "provider_mesh_preflight", 0, false, 0, `${out.verdict} ${out.ms}ms ${probed.map((p) => `${p.name}:${p.ok ? "ok" : "dead"}`).join(",") || "none-probed"}`);
+  // v18: บันทึก audit เฉพาะเมื่อ probe จริงหรือ verdict เปลี่ยน — ลด noise รายร้อยเหตุการณ์/วัน
+  const changed = String(cfg.last_mesh_verdict || "") !== out.verdict;
+  if (probed.length || changed) {
+    await recordUsage(env, "provider_mesh_preflight", 0, false, 0, `${out.verdict} ${out.ms}ms ${probed.map((p) => `${p.name}:${p.ok ? "ok" : "dead"}`).join(",") || "none-probed"}`);
+    if (changed) await setConfig(env, "last_mesh_verdict", out.verdict).catch(() => {});
+  }
   return out;
 }
 
@@ -749,8 +778,21 @@ async function toolChat(env, { system, messages, tools, maxTokens = 2000 }) {
   LIVE_CFG = await loadCooldowns(env);
   const attempts = [];
 
+  // ── ชั้น T0 (v18): Z.ai GLM Flash เป็นชั้นหลัก — ฟรีถาวร + tool calling ผ่านการทดสอบจริง ──
+  //   เหตุผลที่ย้ายขึ้นก่อน Workers AI/Groq: โควตา Groq ฟรีเหลือ 100 คำขอ/วัน/โมเดล (14 ธ.ค. 2026)
+  //   ขณะที่ Z.ai มีความจุมากกว่าและไม่มีค่าใช้จ่าย — ไม่มี key = ผ่านเงียบไปชั้นถัดไป
+  try {
+    const zb = await canSpend(env, "zai");
+    if (!zb.ok) attempts.push(`zai: งบวันนี้หมด (${zb.used}/${zb.cap})`);
+    else {
+      const zr = await zaiToolLayer(env, { system, messages, tools, maxTokens }, attempts, recordUsage);
+      if (zr) return zr;
+    }
+  } catch (e) { attempts.push("zai: " + String(e.message).slice(0, 60)); }
+
   // ── ชั้น T1/T2: Workers AI (ผ่าน AI binding — ไม่กินโควตา Groq เลย) ──
-  if (env.AI) {
+  const wb = await canSpend(env, "workers-ai").catch(() => ({ ok: true }));
+  if (env.AI && wb.ok) {
     for (const modelName of WORKERS_AI_MODELS) {
       if (cooldownUntil("workers-ai")) break; // โควตา 4006 พักทั้ง provider
       if (waiBucketFull()) { // ระยะ 3: burst เกิน 30 call/นาที — ส่งต่อให้ Groq แทนการเผา neurons รัว
@@ -780,10 +822,13 @@ async function toolChat(env, { system, messages, tools, maxTokens = 2000 }) {
   }
 
   // ── ชั้น T3/T4: Groq (เครื่องยนต์เดิม — sticky key + reserveSlot + โควตาต่อคีย์×โมเดล) ──
+  //   v18: ลดบทบาทเป็นชั้นสำรอง + ตรวจงบก่อน (แพลนฟรีเหลือ 100 คำขอ/วัน/โมเดล)
+  const gb = await canSpend(env, "groq").catch(() => ({ ok: true }));
+  if (!gb.ok) attempts.push(`groq: งบวันนี้หมด (${gb.used}/${gb.cap})`);
   const extra = String(LIVE_CFG.groq_models || "").split(",").map((x) => x.trim()).filter(Boolean);
   let avail = [];
   try { avail = Array.isArray(LIVE_CFG.groq_available) ? LIVE_CFG.groq_available : JSON.parse(LIVE_CFG.groq_available || "[]"); } catch {}
-  const models = [...new Set([...GROQ_MODELS, ...extra, ...GROQ_PREFERRED.filter((x) => avail.includes(x))])];
+  const models = gb.ok ? [...new Set([...GROQ_MODELS, ...extra, ...GROQ_PREFERRED.filter((x) => avail.includes(x))])] : [];
   for (const modelName of models) {
     const short = modelName.split("/").pop();
     const payload = {
@@ -816,19 +861,15 @@ async function toolChat(env, { system, messages, tools, maxTokens = 2000 }) {
     }
   }
 
-  // ── ชั้น T5/T6 (v16 P2-1): Z.ai GLM Flash + OpenRouter :free — OpenAI-compatible สำรอง
-  //   ใช้เมื่อมี key เท่านั้น (secret ZAI_API_KEY/OPENROUTER_API_KEY หรือ config ชื่อเดียวกัน)
-  //   ไม่มี key = ผ่านเงียบ ไม่กระทบระบบเดิม
-  try {
-    const zr = await zaiToolLayer(env, { system, messages, tools, maxTokens }, attempts, recordUsage);
-    if (zr) return zr;
-  } catch (e) { attempts.push("zai: " + String(e.message).slice(0, 60)); }
+  // ── ชั้น T6 (v16 P2-1): OpenRouter :free — OpenAI-compatible สำรอง
+  //   ใช้เมื่อมี key เท่านั้น (secret OPENROUTER_API_KEY หรือ config ชื่อเดียวกัน)
+  //   ไม่มี key = ผ่านเงียบ ไม่กระทบระบบเดิม (Z.ai ย้ายขึ้นเป็นชั้น T0 แล้ว)
   try {
     const or = await openRouterToolLayer(env, { system, messages, tools, maxTokens }, attempts, recordUsage);
     if (or) return or;
   } catch (e) { attempts.push("openrouter: " + String(e.message).slice(0, 60)); }
 
-  throw new Error("tool-calling ล้มเหลวทุกชั้น (workers-ai → groq → zai → openrouter) — " + (attempts.join(" | ") || "ไม่มีโมเดลพร้อมใช้"));
+  throw new Error("tool-calling ล้มเหลวทุกชั้น (zai → workers-ai → groq → openrouter) — " + (attempts.join(" | ") || "ไม่มีโมเดลพร้อมใช้"));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

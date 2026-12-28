@@ -299,13 +299,17 @@ async function runChat(env, task, { budgetMs = 24e3 } = {}) {
         //   ตื่นทุกไม่กี่นาทีทั้งวัน + ข้อความบอก "ประมาณ 1 นาที" ตลอด ทั้งที่จริงต้องรอถึงเที่ยงคืน UTC
         //   ใหม่: อ่านจาก COOLDOWN จริงในหน่วยความจำ (loadCooldowns เติมจาก cd_* ไว้แล้วทุกรอบ toolChat)
         //   · มีชั้นที่พักอยู่ → ตื่นตอนชั้นแรกกลับมา + buffer 20 วิ · ไม่มีค่าเลย → default 10 นาที
-        let nextOpenMs = 10 * 60e3;
+        // v18 Quota Governor: งานอัตโนมัติไม่ retry ถี่กว่า 30 นาที (เดิม 60 วินาที → วนซ้ำทั้งวัน)
+        //   งานผู้ใช้ยังปลุกตามเวลารีเซ็ตจริง (อย่างน้อย 60 วินาที) — ผู้ใช้ต้องได้คำตอบก่อนเสมอ
+        const isUserTask = task.source === "owner" || task.source === "member";
+        const minWaitMs = isUserTask ? 60e3 : 30 * 60e3;
+        let nextOpenMs = isUserTask ? 10 * 60e3 : 30 * 60e3;
         let coolingLayers = [];
         try {
           const snap = meshCoolingSnapshot(env);
           coolingLayers = snap.layers.filter((l) => l.cooling).map((l) => l.name);
           if (snap.nextOpenAt) {
-            nextOpenMs = Math.min(Math.max(snap.nextOpenAt - Date.now() + 20e3, 60e3), 24 * 3600e3); // ตื่นตอนรีเซ็ตจริง ไม่มี cap 30 นาทีอีก
+            nextOpenMs = Math.min(Math.max(snap.nextOpenAt - Date.now() + 20e3, minWaitMs), 24 * 3600e3); // ตื่นตอนรีเซ็ตจริง ไม่มี cap 30 นาทีอีก
           }
         } catch { /* ใช้ default */ }
         const userWaiting = task.interaction_token && task.interaction_expires && new Date(task.interaction_expires) > new Date();
@@ -544,6 +548,27 @@ async function processTask(env, taskId, opts) {
     await sb(env, "PATCH", `agent_tasks?id=eq.${taskId}&status=eq.open&or=(locked_until.is.null,locked_until.lt.${encodeURIComponent(nowIso)})`, { locked_until: lockUntil })
   )?.[0];
   if (!locked) return { done: false, busy: true };
+
+  // v18 Quota Governor: งานอัตโนมัติต้องเช็คงบก่อนเรียกโมเดล — งานผู้ใช้ (owner/member) ผ่านเสมอ
+  //   เหตุผล: โควตาฟรีมีจำกัด ผู้ใช้ต้องได้คำตอบก่อนงานที่ระบบสร้างเอง (รายงาน v18 ข้อ 5.4)
+  if (!["owner", "member"].includes(String(locked.source ?? ""))) {
+    try {
+      const { autoBudgetLeft } = await import("../ops/quota.js");
+      const budget = await autoBudgetLeft(env);
+      if (!budget.ok) {
+        const waitMs = 2 * 3600e3; // พัก 2 ชม. แล้วลองใหม่ — ไม่ปิดงานทิ้ง
+        await sb(env, "PATCH", `agent_tasks?id=eq.${taskId}`, {
+          locked_until: null,
+          not_before: new Date(Date.now() + waitMs).toISOString(),
+          last_error: `[quota] งบงานอัตโนมัติวันนี้หมด (${budget.used}/${budget.cap}) — เลื่อน 2 ชม.`,
+        }, "return=minimal").catch(() => {});
+        await audit(env, String(locked.role ?? "system"), "v18:auto_deferred",
+          { task_id: taskId, used: budget.used, cap: budget.cap }, true,
+          `งานอัตโนมัติถูกเลื่อน: งบ ${budget.used}/${budget.cap}`).catch(() => {});
+        return { done: false, deferred: true };
+      }
+    } catch { /* quota พัง = ไม่บล็อกงาน (ไปทางที่ระบบเดิมทำงานต่อได้) */ }
+  }
 
   // v12: งานเลน v12 (source='v12') — เอนจินเดิมทำงานให้ แต่โจทย์ถูกห่อด้วยสัญญางาน
   //   (done-condition + สั่งห้าม + บังคับทำให้จบ) ตอน runWorkSession ส่งมาผ่าน opts.v12Goal
