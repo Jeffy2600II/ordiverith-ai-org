@@ -7,7 +7,7 @@
 //   · แดชบอร์ดเว็บพื้นฐาน (GET /) — ดูสถานะ AI ทำงานไหม ทำอะไร ตามที่ owner สั่ง
 //   · คำสั่ง /meetings — ดูผลที่ประชุมล่าสุด · v7: /initiatives — ดูโครงการบริษัทขับเคลื่อนตัวเอง
 import { verifyDiscordSignature } from "./data/signature.js";
-import { selfTest, groqProbe, providersProbe } from "./mesh/mesh.js";
+import { selfTest, groqProbe, providersProbe, meshCoolingSnapshot } from "./mesh/mesh.js";
 import { resolveRole } from "./conversation/persona.js";
 import { editOriginal } from "./platform/cards.js";
 import { dc, triggerTyping, postStatus, editStatus } from "./platform/dc.js";
@@ -180,11 +180,16 @@ async function handleInternal(request, env, ctx, url) {
     //   เพราะเส้นทางนี้ตอบ gateway ด้วย text ดิบ ไม่ผ่านด่านตรวจขาออก แล้ว gateway โพสต์ลง Discord ตรง ๆ
     //   ทุกเส้นทางที่ข้อความถึงผู้ใช้ต้องผ่าน safeText เสมอ (sendReply/postStaff ทำแล้ว เหลือจุดนี้จุดเดียว)
     const replyText = result.done ? await safeText(env, String(result.text ?? ""), { where: `internal#task${taskId}` }) : null;
+    // v17 hotfix: งานถูกจัดคิวรอโควตารีเซ็ต → ส่งข้อความบอกเวลาจริงกลับให้ gateway แสดงทันที
+    //   (เดิม status=pending เงียบ ๆ → gateway โพสต์ "รอ 1-2 นาที" ที่ไม่ตรงความจริงเลย)
+    const queueText = result.queued_for_reset ? await safeText(env, String(result.queue_text ?? ""), { where: `internal#queue${taskId}` }) : null;
     return Response.json({
       ok: true,
       task_id: taskId,
-      status: result.done ? "done" : "pending",
+      status: result.done ? "done" : result.queued_for_reset ? "queued" : "pending",
       text: replyText ? replyText.slice(0, 1800) : null,
+      queue_text: queueText ? queueText.slice(0, 1800) : null, // gateway แสดงข้อความนี้เมื่อโควตาหมด (บอกเวลารีเซ็ตจริง)
+      retry_in_ms: result.retry_in_ms ?? null,
       status_message_id: statusMsgId, // v17 2A: มีค่าเมื่อโพสต์ข้อความสถานะไปแล้ว — gateway edit ข้อความนี้เป็นคำตอบ
     });
   }
@@ -634,11 +639,23 @@ async function handleCommandCore(interaction, env, ctx) {
         const zaiKey = env.ZAI_API_KEY || cfg.zai_api_key;
         const orKey = env.OPENROUTER_API_KEY || cfg.openrouter_api_key;
         const backupLine = `🛡️ ชั้นสำรอง: ${zaiKey ? "✅ Z.ai GLM Flash พร้อม" : "⬜ Z.ai (ใส่ key: /setconfig zai_api_key <key> หรือ secret ZAI_API_KEY)"} · ${orKey ? "✅ OpenRouter :free พร้อม" : "⬜ OpenRouter (:free — /setconfig openrouter_api_key <key>)"}`;
+        // v17 hotfix: สถานะ "ชั้นไหนพัก ตื่นกี่โมง" แบบเห็นเวลาไทยจริง — owner วินิจฉัยเองได้ว่าทำไมช้า
+        let coolingLine = "🟢 ทุกชั้นโมเดลพร้อมใช้งาน";
+        try {
+          const snap = meshCoolingSnapshot(env);
+          const cooling = snap.layers.filter((l) => l.cooling);
+          if (cooling.length) {
+            const fmtTh = (t) => new Date(t).toLocaleTimeString("th-TH", { timeZone: "Asia/Bangkok", hour: "2-digit", minute: "2-digit" });
+            coolingLine = `🔴 ชั้นที่พักอยู่: ${cooling.map((l) => `${l.name} (ตื่น ~${fmtTh(l.until)} น.)`).join(" · ")}` +
+              (zaiKey || orKey ? "" : `\n💡 ทุกชั้นหลักพักพร้อมกัน — ใส่ key Z.ai แล้วระบบจะมีชั้นรองใช้ทันที`);
+          }
+        } catch { /* snapshot พัง = ไม่แสดง ไม่กระทบ /status */ }
         await editOriginal(
           env, interaction.token,
           `**🟢 สถานะระบบ ORDIVERITH AI C-Suite**\nลำดับโมเดล: workers-ai → groq → zai → openrouter (พักอัตโนมัติเมื่อโควตาหมด)\n` +
             tests.join("\n") +
             `\n${latencyLine}\n` +
+            `${coolingLine}\n` +
             `${backupLine}\n` +
             `${env.SUPABASE_URL && env.SUPABASE_SERVICE_KEY ? openTasks ? "✅ Supabase ตอบได้" : "⚠️ Supabase เข้าถึงไม่ได้" : "⬜ Supabase ไม่ได้ตั้งค่า"}\n${setup}\n` +
             `งานค้าง: ${openTasks?.length ?? "?"} · รออนุมัติ: ${pending?.length ?? "?"} · ข้อผิดพลาดล่าสุด: ${errors?.length ?? "?"}\nดูภาพรวมทั้งหมดได้ที่หน้าเว็บแดชบอร์ดของระบบ`

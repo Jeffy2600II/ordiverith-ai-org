@@ -198,11 +198,17 @@ async function onMessage(msg) {
         });
       }
     } else {
-      // งานยังไม่เสร็จในงบเวลา — cron ของ Worker จะเก็บต่อ แล้ว gateway จะเข้าไปอ่านผลมาตอบในรอบถัดไป
+      // v17 hotfix: โควตาหมด → worker ส่ง queue_text บอกเวลารีเซ็ตจริงมาแล้ว (ผ่านด่านตรวจแล้ว) — ใช้ข้อความนั้นเลย
+      //   เดิมพิมพ์ "ไม่กี่นาที" ตายตัว ทั้งที่บางวันจริงคือรอถึงเที่ยงคืน UTC = หลอกผู้ใช้โดยไม่ตั้งใจ
+      const queueText = out.queue_text ? String(out.queue_text).slice(0, 1800) : null;
       await fetch("https://discord.com/api/v10/channels/" + msg.channel_id + "/messages", {
         method: "POST",
         headers: { Authorization: auth, "Content-Type": "application/json" },
-        body: JSON.stringify({ content: "⏳ งานเข้าคิวแล้ว กำลังประมวลผลต่อ — คำตอบจะตามมาในไม่กี่นาที", allowed_mentions: { parse: [] } }),
+        body: JSON.stringify({
+          content: queue_text || "⏳ งานเข้าคิวแล้ว กำลังประมวลผลต่อ — คำตอบจะตามมาในไม่กี่นาที",
+          allowed_mentions: { parse: [] },
+          ...(out.status === "queued" ? {} : { message_reference: { message_id: msg.id } }), // โควตาหมดไม่ reply ซ้อน ให้เป็นข้อความแยกอ่านง่าย
+        }),
       });
     }
   } catch (e) {

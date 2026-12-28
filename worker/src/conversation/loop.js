@@ -16,7 +16,7 @@
 //   · เลิกบันทึกคำตอบ/ประวัติบทสนทนาลง DB — บริบทต่อเนื่องดึงจากช่อง Discord จริง (gateway ส่งมา)
 //   · เลิกจด episode ถาม-ตอบ (ต้นเหตุที่คำถามเดิมได้คำตอบเดิมเป๊ะ)
 //   · ส่ง requester ให้การ์ดอนุมัติ + บันทึกเฉพาะ "บันทึกการลงมือ" ไม่ใช่คำตอบ
-import { chatModel, toolChat, explainError, providersReadyCheck } from "../mesh/mesh.js";
+import { chatModel, toolChat, explainError, providersReadyCheck, meshCoolingSnapshot } from "../mesh/mesh.js";
 import { audit, nudgeScheduler } from "../data/store.js"; // v14 ระยะ 1: บันทึก trace เวลาต่องาน (ms)
 import { PERSONAS, buildSystemPrompt, moodLine } from "./persona.js";
 import { guardedExec, schemaToolsFor, postStaff, delegateResultGate, actionResultGate, BOUNCE_MARKER } from "../safety/gate-action.js";
@@ -294,18 +294,29 @@ async function runChat(env, task, { budgetMs = 24e3 } = {}) {
             continue;
           }
         } catch { verified = true; /* probe พัง = ถือว่ายืนยันแล้ว (ไปทางปลอดภัย: จัดคิว) */ }
-        // หาเวลาพักที่สั้นที่สุดที่ยังมีชีวิต → งานกลับมาเองตอนโควตารีเซ็ต
-        let nextOpenMs = 5 * 60e3; // default 5 นาที ถ้าไม่เจอค่า cd_*
+        // v17 hotfix (28 ธ.ค.): จัดคิวถึง "เวลารีเซ็ตจริง" ไม่ใช่ค่าตายตัว
+        //   เดิม: min(cd_*) + floor 60 วิ + cap 30 นาที → วงจร 429 รายวัน (cd สั้นจาก clamp เดิม) ทำให้
+        //   ตื่นทุกไม่กี่นาทีทั้งวัน + ข้อความบอก "ประมาณ 1 นาที" ตลอด ทั้งที่จริงต้องรอถึงเที่ยงคืน UTC
+        //   ใหม่: อ่านจาก COOLDOWN จริงในหน่วยความจำ (loadCooldowns เติมจาก cd_* ไว้แล้วทุกรอบ toolChat)
+        //   · มีชั้นที่พักอยู่ → ตื่นตอนชั้นแรกกลับมา + buffer 20 วิ · ไม่มีค่าเลย → default 10 นาที
+        let nextOpenMs = 10 * 60e3;
+        let coolingLayers = [];
         try {
-          const cfgAll = await getConfig(env, true).catch(() => ({}));
-          const ends = Object.entries(cfgAll || {})
-            .filter(([k]) => k.startsWith("cd_"))
-            .map(([, v]) => Date.parse(v || ""))
-            .filter((t) => t > Date.now());
-          if (ends.length) nextOpenMs = Math.min(Math.max(Math.min(...ends) - Date.now() + 5e3, 60e3), 30 * 60e3);
+          const snap = meshCoolingSnapshot(env);
+          coolingLayers = snap.layers.filter((l) => l.cooling).map((l) => l.name);
+          if (snap.nextOpenAt) {
+            nextOpenMs = Math.min(Math.max(snap.nextOpenAt - Date.now() + 20e3, 60e3), 24 * 3600e3); // ตื่นตอนรีเซ็ตจริง ไม่มี cap 30 นาทีอีก
+          }
         } catch { /* ใช้ default */ }
         const userWaiting = task.interaction_token && task.interaction_expires && new Date(task.interaction_expires) > new Date();
-        const humanText = `ระบบ AI กำลังพักโมเดลชั่วคราว (ผู้ให้บริการทุกชั้นตรวจแล้วว่าพักจริง ไม่ใช่ชั่วครู่) — คำถามนี้ถูกจัดคิวไว้แล้ว จะตอบอัตโนมัติเมื่อโควตารีเซ็ต (ประมาณ ${Math.round(nextOpenMs / 60e3)} นาที) ไม่ต้องถามซ้ำ`;
+        // v17 hotfix: ข้อความบอก "เวลาจริง" + ทางออก — ไม่ใช่ "ประมาณ 1 นาที" ที่ไม่เป็นจริง
+        //   > 45 นาที = โควตารายวันหมด แจ้งว่ารีเซ็ตเที่ยงคืน UTC (07:00 ไทย) + ทางแก้ถาวร (ใส่ key ชั้นสำรอง)
+        const waitMin = Math.round(nextOpenMs / 60e3);
+        const isDaily = nextOpenMs > 45 * 60e3;
+        const resetAtLocal = new Date(Date.now() + nextOpenMs).toLocaleTimeString("th-TH", { timeZone: "Asia/Bangkok", hour: "2-digit", minute: "2-digit" });
+        const humanText = isDaily
+          ? `โควตาโมเดลฟรีรายวันหมดแล้ว (ชั้นที่พัก: ${coolingLayers.join(", ") || "ทุกชั้น"}) — คำถามนี้ถูกจัดคิวไว้แล้วและจะตอบอัตโนมัติเมื่อโควตารีเซ็ต ประมาณ ${resetAtLocal} น. (เที่ยงคืน UTC ของผู้ให้บริการ) ไม่ต้องถามซ้ำครับ\n💡 ทางแก้ถาวร: ใส่ key ชั้นสำรอง (Z.ai ฟรีถาวร) ด้วยคำสั่ง /setconfig zai_api_key <key> แล้วระบบจะใช้ชั้นสำรองตอนโควตาหลักหมดโดยอัตโนมัติ`
+          : `ระบบ AI กำลังพักโมเดลชั่วคราว (ชั้นที่พัก: ${coolingLayers.join(", ") || "ทุกชั้น"}) — คำถามนี้ถูกจัดคิวไว้แล้ว จะตอบอัตโนมัติเมื่อโควตารีเซ็ต ประมาณ ${waitMin} นาที (${resetAtLocal} น.) ไม่ต้องถามซ้ำ`;
         // งานกลับคิว: ไม่นับ attempts (ไม่ใช่ความผิดของงาน) แล้วปิดการ์ด interaction ด้วยข้อความจริง
         await sb(env, "PATCH", `agent_tasks?id=eq.${task.id}`, {
           locked_until: null,
@@ -316,7 +327,7 @@ async function runChat(env, task, { budgetMs = 24e3 } = {}) {
         if (userWaiting && task.interaction_token) {
           await editOriginal(env, task.interaction_token, `⏸️ ${humanText}`).catch(() => {});
         }
-        return { done: false, queued_for_reset: true, retry_in_ms: nextOpenMs };
+        return { done: false, queued_for_reset: true, retry_in_ms: nextOpenMs, queue_text: humanText }; // v17: ส่งข้อความจริงกลับให้เส้นทาง gateway ใช้แสดงผลด้วย
       }
       // เครื่องมือใช้ไม่ได้ (โมเดล/โควตา) → ตอบจากความรู้+ความจำเท่าที่มี
       try {

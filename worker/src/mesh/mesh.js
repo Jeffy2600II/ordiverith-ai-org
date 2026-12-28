@@ -438,8 +438,19 @@ async function recordUsage(env, modelName, tokens, isErr, cached = 0, why = "") 
           //     ไม่ใช่ราย key (ปัญหาอยู่ที่ IP ไม่ใช่คีย์ — เดิมพักพร้อมกันเป๊ะแล้วตื่นพร้อมกันเป๊ะ = burst ซ้ำ)
           //   · 401 = คีย์เสีย (ถาวร) → พักยาว
           if (res.status === 429) {
-            waitMs = waitMs || 20e3; // Groq ไม่ให้ ra บางครั้ง — ค่าเริ่มต้น 20 วิ (TPM window กว้างกว่านั้น)
-            waitMs = jitterMs(Math.min(Math.max(waitMs, 5e3), 5 * 60e3));
+            // v17 hotfix (28 ธ.ค. 2026 — บั๊ก "พักโมเดลทุกชั้น" ทั้งวัน):
+            //   เดิมบีบทุก 429 เหลือสูงสุด 5 นาที แม้จะเป็น "โควตารายวันหมด" (TPD 1k/วัน สมัยใหม่
+            //   หรือ Token Exhausted) → ตื่นทุก 5 นาที ยิง 429 ซ้ำ วนทั้งวัน = ลุกไหม้โควตา
+            //   ใหม่: แยกชนิดโควตา — รายวันพักถึงเที่ยงคืน UTC จริง · รายนาทีคง 5 นาทีตามเดิม
+            const daily = /tokens? per day|TPD|daily|Token Exhausted|exceeded your current quota/i.test(msg);
+            if (daily) {
+              waitMs = msUntilUtcMidnight();
+              setCooldown("groq", waitMs); // รายวัน = ทั้ง org หมดพร้อมกัน → พักทั้ง provider ไม่ใช่ราย key
+              await persistCooldown(env, "groq", waitMs);
+            } else {
+              waitMs = waitMs || 20e3; // Groq ไม่ให้ ra บางครั้ง — ค่าเริ่มต้น 20 วิ (TPM window กว้างกว่านั้น)
+              waitMs = jitterMs(Math.min(Math.max(waitMs, 5e3), 5 * 60e3));
+            }
           } else if (res.status === 403) {
             waitMs = jitterMs((10 + Math.floor(Math.random() * 5)) * 60e3); // 10-15 นาที + jitter
             setCooldown("groq", waitMs); // พักทั้ง provider ที่ระดับ IP — ทุก key หยุดยิงไปเลย
@@ -1032,6 +1043,30 @@ async function providersProbe(env) {
   return out;
 }
 
+// ── v17 hotfix: มองเห็นสถานะชั้นโมเดลจากภายนอก (loop.js ใช้คำนวณเวลารีเซ็ตจริง · /status ใช้แสดงผล) ──
+//   คืน { allCooling, nextOpenAt (ms epoch หรือ null), layers: [{name, cooling, until}] }
+//   อ่านจาก COOLDOWN ในหน่วยความจำ (ถูก loadCooldowns เติมจาก cd_* ทุกครั้งก่อน toolChat แล้ว)
+function meshCoolingSnapshot(env) {
+  const layers = [];
+  let nextOpenAt = null;
+  const push = (name, coolingUntil) => {
+    const until = coolingUntil || 0;
+    layers.push({ name, cooling: !!until, until: until || null });
+    if (until && (nextOpenAt === null || until < nextOpenAt)) nextOpenAt = until;
+  };
+  push("workers-ai", cooldownUntil("workers-ai"));
+  // Groq: พักทั้ง provider (cd_groq) หรือทุก key×โมเดลพักพร้อมกัน
+  const gAll = cooldownUntil("groq");
+  if (gAll) {
+    push("groq", gAll);
+  } else {
+    const keys = groqKeys(env);
+    const perKey = keys.map((k) => cooldownUntil(`groq|openai/gpt-oss-120b|${k.id}`)).filter(Boolean);
+    push("groq", perKey.length && perKey.length === keys.length ? Math.min(...perKey) : 0);
+  }
+  return { allCooling: layers.every((l) => l.cooling), nextOpenAt, layers };
+}
+
 export {
   WORKERS_AI_MODELS,
   chatModel,
@@ -1046,4 +1081,5 @@ export {
   groqProbe,
   providersProbe,
   providersReadyCheck,
+  meshCoolingSnapshot,
 };

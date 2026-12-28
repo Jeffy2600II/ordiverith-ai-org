@@ -22,7 +22,7 @@
 //   ศุกร์  10:00 UTC (17:00 ไทย) CEO สรุปผลรายสัปดาห์
 //   00:00–08:00 ไทย: ทีมพัก (งานบ้านกลั่นความจำ+สำรองสมอง 03:00 ไทย 20:00 UTC เหมือนเดิม)
 //   + รอบวิจัย 09:00 UTC (16:00 ไทย) จ-ศ หมุนตำแหน่ง (ดู research.js)
-import { sb, getConfig, setConfig } from "../data/store.js";
+import { sb, getConfig, setConfig, audit } from "../data/store.js";
 import { dc } from "../platform/dc.js";
 import { COMMANDS, COMMANDS_VERSION } from "../platform/commands.js";
 import { processTask } from "../conversation/loop.js";
@@ -307,6 +307,23 @@ async function heartbeat(env, time) {
   const hour = time.getUTCHours();
   const minute = time.getUTCMinutes();
   const dow = time.getUTCDay(); // 0=อาทิตย์ ... 1=จันทร์ ... 5=ศุกร์
+  // v17 hotfix (28 ธ.ค. — บั๊ก "พักโมเดลทุกชั้น" ทั้งวัน): ทุกชั้นโมเดลพัก = ไม่สร้างงานตรวจรอบนี้
+  //   เหตุผล 2 ข้อ: (1) งานที่สร้างไปก็ตายกลางทางแล้วจัดคิวใหม่ — เปลืองพอ ๆ กับยิงเปล่า
+  //   (2) รอบตรวจ 5 ตำแหน่ง×ทุกชั่วโมงคือแหล่งกินโควตาใหญ่สุด พอหยุดตอนโควตาหมด = โควตาที่เหลือ
+  //   (และหลังรีเซ็ต) ถูกเก็บไว้ให้ "คำถามของผู้ใช้" ก่อนเสมอ
+  //   ยกเว้น: รอบรายสัปดาห์ (จันทร์ 02:00 = weekly_plan, เสาร์ 02:00 = weekly_learning) ยังสร้างตามปกติ
+  //   — งานสำคัญกับธุรกิจ รอในคิวจนโควตารีเซ็ตเองได้
+  try {
+    const { meshCoolingSnapshot } = await import("../mesh/mesh.js");
+    const snap = meshCoolingSnapshot(env);
+    if (snap.allCooling) {
+      const isWeeklyRound = hour === 2 && (dow === 1 || dow === 6);
+      if (!isWeeklyRound) {
+        await audit(env, "system", "heartbeat_skipped", { reason: "all model layers cooling", next_open: snap.nextOpenAt }, true, `v17: ข้ามรอบตรวจ ${hour}:${minute} UTC — ทุกชั้นพัก เก็บโควตาให้คำถามผู้ใช้`).catch(() => {});
+        return;
+      }
+    }
+  } catch { /* snapshot พัง = ตัดสินใจแบบเดิม (สร้างงานตามปกติ) */ }
   for (const hb of HEARTBEATS) {
     if (!hb.hours.includes(hour) || minute >= 5) continue; // รอบตรวจสร้างเฉพาะช่วง 5 นาทีแรกของชั่วโมงนั้น
     if (hb.days && !hb.days.includes(dow)) continue;      // รอบรายสัปดาห์: เฉพาะวันที่กำหนด
