@@ -23,7 +23,7 @@ name = "SCHEDULER"
 class_name = "SchedulerDO"
 
 [[migrations]]
-tag = "v15_scheduler_do"
+tag = "v16_scheduler_do"
 new_sqlite_classes = ["SchedulerDO"]
 
 # Secrets (ตั้งด้วย wrangler secret put ห้ามใส่ในไฟล์นี้):
