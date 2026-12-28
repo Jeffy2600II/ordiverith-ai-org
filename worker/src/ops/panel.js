@@ -111,7 +111,7 @@ async function meshHealth(env, cfg) {
 }
 
 function renderHtml(d) {
-  const { cfg, tasks, pending, meetings, auditRows, initiatives, openTasks, waitPending, errAudit, activeIni, perms, mesh } = d;
+  const { cfg, tasks, pending, meetings, auditRows, initiatives, openTasks, waitPending, errAudit, activeIni, perms, mesh, quota, plans } = d;
   const hbs = Object.entries(cfg)
     .filter(([k]) => k.startsWith("hb_last_"))
     .map(([k, v]) => ({ role: k.replace("hb_last_", "").replace(/_hb$|_daily$/, ""), at: v }))

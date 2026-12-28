@@ -574,8 +574,7 @@ async function handleCommandCore(interaction, env, ctx) {
         interaction_expires: new Date(Date.now() + 14 * 6e4).toISOString(),
         // v7.2: แนบช่องที่ใช้คำสั่ง — ให้งานที่ถูกมอบต่อส่งผลมาช่องเดิมได้
         reply_channel_id: interaction.channel_id ? String(interaction.channel_id) : null,
-        // v8: แนบ user_id ของผู้ถาม + message id — ให้ dm_user และการอ้างอิงข้อความทำงานครบ
-        user_id: String(userId),
+        // v8: user_id ของผู้ถามถูกแนบไว้แล้วด้านบน (interaction_token/expires อยู่บรรทัดก่อน)
       }).catch((err) => (console.error("create task failed:", err.message), null));
       const taskId = created?.[0]?.id;
       if (!taskId) return ephemeral("บันทึกงานไม่สำเร็จ (Supabase) ลองใหม่อีกครั้ง");
@@ -758,7 +757,12 @@ export default {
 
     // แดชบอร์ดพื้นฐาน (ภาษาไทย รีเฟรชอัตโนมัติ) — ตั้ง secret DASH_KEY เพื่อล็อคด้วย ?key=
     if (request.method === "GET" && url.pathname === "/") {
-      return handleDashboard(request, env);
+      try {
+        return await handleDashboard(request, env);
+      } catch (e) {
+        console.error("dashboard failed:", e.message);
+        return new Response("dashboard error: " + String(e.message).slice(0, 200), { status: 500, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+      }
     }
     if (request.method !== "POST") return new Response("ORDIVERITH AI C-Suite กำลังทำงานอยู่ (แดชบอร์ด: เปิดหน้านี้ด้วยเบราว์เซอร์)", { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8" } });
     // Interaction ที่ Discord ยิงตรงมา (เมื่อตั้ง Interactions Endpoint URL ชี้ที่ Worker)

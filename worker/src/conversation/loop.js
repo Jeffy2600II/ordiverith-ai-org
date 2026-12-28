@@ -141,6 +141,7 @@ async function completeReply(env, { system, messages, maxTokens, persona, depth 
     try {
       const tail = text.slice(-160); // หางข้อความเดิม — จุดเชื่อมให้โมเดลไล่ต่อได้ถูก
       const c = await toolChat(env, {
+        kind: ["owner", "member"].includes(String(task.source)) ? "user" : "auto",
         system: system + `\n\n(คุณกำลังพิมพ์คำตอบและถูกตัดกลาง — พิมพ์ต่อจากจุดเดิมเป็นภาษาธรรมชาติ ห้ามเริ่มใหม่ ห้ามทวนสิ่งที่พิมพ์แล้ว ห้ามขอโทษ ห้ามพูดว่า "ต่อไปนี้" เพียงแค่ไล่ข้อความต่อทันที จนจบสมบูรณ์)`,
         messages: [...messages, { role: "assistant", content: text.slice(-2200) }, { role: "user", content: `(พิมพ์ต่อจาก: "...${tail}" — ต่อเนื่องเป็นธรรมชาติ ไม่ต้องทวน จนจบคำตอบ)` }],
         tools: [], maxTokens,
@@ -274,7 +275,7 @@ async function runChat(env, task, { budgetMs = 24e3 } = {}) {
 
     let message;
     try {
-      const r = await toolChat(env, { system, messages: msgs, tools: schemas, maxTokens: 2000 }); // v15: 1400→2000 (ลดโอกาสโดนตัด length; มี continuation รองรับถ้ายังโดน)
+      const r = await toolChat(env, { system, messages: msgs, tools: schemas, maxTokens: 2000, kind: ["owner", "member"].includes(String(task.source)) ? "user" : "auto" }); // v18: งานผู้ใช้เริ่มที่ Workers AI (เร็ว) ก่อน Z.ai/Groq
       message = r.message;
     } catch (err) {
       // ── v15 Provider Mesh: "โควตาหมด" ต้องพิสูจน์จริงก่อนแจ้งผู้ใช้ ──

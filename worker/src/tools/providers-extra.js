@@ -24,7 +24,7 @@ async function getCfgValue(env, cfgKeys) {
 
 // เรียก OpenAI-compatible endpoint แบบ tool-calling
 //   คืน { message, model, tokens, cached } เหมือนชั้นอื่นของ toolChat ทุกประการ
-async function openaiCompatToolCall(env, { endpoint, apiKey, model, system, messages, tools, maxTokens, extraHeaders = {} }) {
+async function openaiCompatToolCall(env, { endpoint, apiKey, model, system, messages, tools, maxTokens, extraHeaders = {}, timeoutMs = 30_000 }) {
   const t0 = Date.now();
   const res = await fetch(endpoint, {
     method: "POST",
@@ -41,7 +41,7 @@ async function openaiCompatToolCall(env, { endpoint, apiKey, model, system, mess
       temperature: 0.3,
       max_tokens: maxTokens,
     }),
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const bodyTxt = await res.text();
   if (!res.ok) {
@@ -72,6 +72,7 @@ async function zaiToolLayer(env, { system, messages, tools, maxTokens }, attempt
         apiKey: key,
         model,
         system, messages, tools, maxTokens,
+        timeoutMs: 12_000, // v18: Z.ai จาก Cloudflare บางครั้งช้า/หมดเวลา — ตัดเร็วเพื่อไปชั้นถัดไป
       });
       if (r.message) {
         if (recordUsage) await recordUsage(env, model, r.tokens, false, 0, `ms=${r.ms}`).catch(() => {});
@@ -80,9 +81,10 @@ async function zaiToolLayer(env, { system, messages, tools, maxTokens }, attempt
       attempts.push(`zai/${model}: ตอบกลับว่าง`);
     } catch (err) {
       attempts.push(`zai/${model}: ${String(err.message).slice(0, 90)}`);
-      // 429 (รวม 1302/1305 ของ Z.ai) = โควตา/บริการหนาแน่น → พักทั้งชั้น 5 นาที ไม่ยิงซ้ำเปล่า
-      if (err.status === 429) {
-        ZAI_PAUSE_UNTIL = Date.now() + 5 * 60e3;
+      // v18: 429/401/timeout จาก Z.ai (รวม 1302/1305) = บริการหนาแน่นหรือเครือข่ายไม่นิ่ง
+      //   → พักทั้งชั้น 10 นาที ไม่ให้ทุก call ต้องรอ 12 วินาทีซ้ำ ๆ
+      if (err.status === 429 || err.status === 401 || err.status === 408 || /timeout|aborted/i.test(String(err.message))) {
+        ZAI_PAUSE_UNTIL = Date.now() + 10 * 60e3;
         break;
       }
     }
@@ -115,8 +117,8 @@ async function openRouterToolLayer(env, { system, messages, tools, maxTokens }, 
       attempts.push(`openrouter/${model}: ตอบกลับว่าง`);
     } catch (err) {
       attempts.push(`openrouter/${model}: ${String(err.message).slice(0, 90)}`);
-      // 402/429 = โควตา :free หมด → หยุดยิงเปล่ารอบนี้
-      if (err.status === 402 || err.status === 429) break;
+      // 401/402/429 = key ใช้ไม่ได้หรือโควตา :free หมด → หยุดยิงเปล่ารอบนี้
+      if (err.status === 401 || err.status === 402 || err.status === 429) break;
     }
   }
   return false;

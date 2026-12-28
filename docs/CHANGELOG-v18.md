@@ -11,7 +11,8 @@
 - **Wake engine (เฟส 0):** `src/ops/wake.js` คำนวณเวลาปลุกจากงานจริง — งานผู้ใช้ปลุกทันที, งานอัตโนมัติห่างกัน ≥30 นาที, ไม่มี cap 60 วินาที
 - **DO/cron:** MAX_GAP 15 นาที → 6 ชม.; cron */30 → รายชั่วโมง (safety net)
 - **Quota Governor (เฟส 1):** `src/ops/quota.js` + ตาราง agent_quota_ledger (fallback: agent_config) บันทึกทุกการเรียก ตรวจงบก่อนเรียก zai/workers-ai/groq และงานอัตโนมัติต้องมีงบเหลือ (ค่าเริ่มต้น 40 request/วัน)
-- **Model mesh:** Z.ai GLM Flash ย้ายขึ้นเป็นชั้นหลัก (T0) → Workers AI → Groq → OpenRouter; Z.ai เจอ 429 พัก 5 นาที
+- **Model mesh:** แยกตามชนิดงาน — งานอัตโนมัติเริ่มที่ Z.ai GLM Flash (T0) → Workers AI → Groq → OpenRouter; งานผู้ใช้เริ่มที่ Workers AI (เร็ว) → Z.ai → Groq → OpenRouter
+  - หมายเหตุ: ทดสอบจาก Cloudflare พบ Z.ai ใช้เวลา 3–13 วินาทีต่อครั้งและบางครั้ง 429/หมดเวลา จึงตั้ง timeout 12 วินาทีและพักชั้น 10 นาทีเมื่อล้ม (ไม่ให้ทุก call รอนาน)
 - **Probe cap:** จำกัด probe จริง 4 ครั้ง/วัน + บันทึก audit เฉพาะเมื่อ verdict เปลี่ยน (ลด 342 เหตุการณ์/วัน)
 - **Self-Planning (เฟส 2):** `src/org/planner.js` สร้างแผน 2–4 ช่วง/วัน (AI สร้าง, fallback deterministic), ทำงาน WIP=1, มี done-condition, เก็บใน agent_plans (fallback: agent_config)
 - **โหมด:** autonomy_mode = legacy (ค่าเริ่มต้น) | shadow (สร้างแผนอย่างเดียว) | plan (ปลุกทำงานตามแผน + ลดรอบตรวจเดิมเหลือรายสัปดาห์)

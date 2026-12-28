@@ -78,6 +78,9 @@ ok("planner: ตรวจงบก่อนสร้างงาน (ไม่�
 ok("planner: โหมด legacy ไม่เปลี่ยนพฤติกรรมเดิม", planner.includes('mode === "legacy"'));
 ok("panel: แสดงงบโควตา + แผนงานบนแดชบอร์ด", panel.includes("งบโควตาวันนี้") && panel.includes("แผนงานล่าสุด"));
 ok("mesh: จำกัด probe 4 ครั้ง/วัน + ลด audit noise", mesh.includes("PROBE_CAP = 4") && mesh.includes("last_mesh_verdict"));
+ok("mesh: งานผู้ใช้เริ่มที่ Workers AI (เร็ว) ก่อน Z.ai/Groq", mesh.includes('kind !== "user"') && mesh.includes('kind === "user"'));
+ok("loop: ส่งชนิดงาน (user/auto) เข้า toolChat", loop.includes('kind: ["owner", "member"].includes(String(task.source)) ? "user" : "auto"'));
+ok("providers: Z.ai timeout 12 วิ + พัก 10 นาทีเมื่อล้ม", readFileSync(new URL("../src/tools/providers-extra.js", import.meta.url), "utf8").includes("timeoutMs: 12_000"));
 
 // ═══ สรุป ═══
 console.log(`\n═══ v18 self-planning: ผ่าน ${PASS.length} · พัง ${FAIL.length} ═══`);

@@ -774,21 +774,26 @@ async function workersAIToolCall(env, { system, messages, tools, modelName, maxT
   return { message, model: modelName, tokens, cached: 0 };
 }
 
-async function toolChat(env, { system, messages, tools, maxTokens = 2000 }) {
+async function toolChat(env, { system, messages, tools, maxTokens = 2000, kind = "auto" }) {
   LIVE_CFG = await loadCooldowns(env);
   const attempts = [];
 
-  // ── ชั้น T0 (v18): Z.ai GLM Flash เป็นชั้นหลัก — ฟรีถาวร + tool calling ผ่านการทดสอบจริง ──
-  //   เหตุผลที่ย้ายขึ้นก่อน Workers AI/Groq: โควตา Groq ฟรีเหลือ 100 คำขอ/วัน/โมเดล (14 ธ.ค. 2026)
-  //   ขณะที่ Z.ai มีความจุมากกว่าและไม่มีค่าใช้จ่าย — ไม่มี key = ผ่านเงียบไปชั้นถัดไป
-  try {
-    const zb = await canSpend(env, "zai");
-    if (!zb.ok) attempts.push(`zai: งบวันนี้หมด (${zb.used}/${zb.cap})`);
-    else {
+  // ── ชั้น Z.ai GLM Flash (v18): ฟรี + tool calling ผ่านการทดสอบจริง ──
+  //   ลำดับขึ้นกับชนิดงาน: งานอัตโนมัติ (kind="auto") ใช้ Z.ai ก่อนเพื่อเก็บโควตา Workers AI/Groq
+  //   งานผู้ใช้ (kind="user") ใช้ Workers AI ก่อนเพื่อความเร็ว (Z.ai จาก Cloudflare บางครั้งช้า)
+  //   ไม่มี key = ผ่านเงียบไปชั้นถัดไป · งบโควตาจาก Quota Governor
+  const tryZai = async () => {
+    try {
+      const zb = await canSpend(env, "zai");
+      if (!zb.ok) { attempts.push(`zai: งบวันนี้หมด (${zb.used}/${zb.cap})`); return null; }
       const zr = await zaiToolLayer(env, { system, messages, tools, maxTokens }, attempts, recordUsage);
-      if (zr) return zr;
-    }
-  } catch (e) { attempts.push("zai: " + String(e.message).slice(0, 60)); }
+      return zr || null;
+    } catch (e) { attempts.push("zai: " + String(e.message).slice(0, 60)); return null; }
+  };
+  if (kind !== "user") {
+    const zr = await tryZai();
+    if (zr) return zr;
+  }
 
   // ── ชั้น T1/T2: Workers AI (ผ่าน AI binding — ไม่กินโควตา Groq เลย) ──
   const wb = await canSpend(env, "workers-ai").catch(() => ({ ok: true }));
@@ -819,6 +824,12 @@ async function toolChat(env, { system, messages, tools, maxTokens = 2000 }) {
         if (cooldownUntil("workers-ai")) break;
       }
     }
+  }
+
+  // งานผู้ใช้: ถ้า Workers AI ไม่สำเร็จ → ลอง Z.ai ก่อนไป Groq (Z.ai ฟรีและมี tool calling)
+  if (kind === "user") {
+    const zr = await tryZai();
+    if (zr) return zr;
   }
 
   // ── ชั้น T3/T4: Groq (เครื่องยนต์เดิม — sticky key + reserveSlot + โควตาต่อคีย์×โมเดล) ──
