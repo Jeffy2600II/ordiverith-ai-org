@@ -1,7 +1,7 @@
 import { trim as _ } from "../data/text.js";
 import { getConfig, setConfig, sb, audit } from "../data/store.js";
 import { recordQuota, providerOf, canSpend } from "../ops/quota.js"; // v18 Quota Governor
-import { zaiToolLayer, openRouterToolLayer } from "../tools/providers-extra.js"; // v16 P2-1: ชั้นสำรอง Z.ai/OpenRouter
+import { zaiToolLayer, openRouterToolLayer, mistralToolLayer, geminiToolLayer } from "../tools/providers-extra.js"; // v16/v19: ชั้นสำรอง Z.ai/OpenRouter/Mistral/Gemini
 let LIVE_CFG = {};
 
 const TIMEOUT_MS = 15e3; // ต่อการเรียกครั้งเดียว
@@ -151,7 +151,27 @@ function extractText(t) {
   return typeof n === "string" ? n : JSON.stringify(n);
 }
 
+async function sha256Hex(text) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(text)));
+  return [...new Uint8Array(buf)].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+
 async function chatModel(env, { system, messages, model = {}, temperature = 0.45, maxTokens = 1100 }) {
+  // v19 semantic-lite cache: คำถามซ้ำ (แผน/สรุป/รายงาน) ไม่เรียกโมเดลซ้ำ — เก็บใน KV 1 ชม.
+  //   ใช้ exact hash ของ system+messages+พารามิเตอร์ (ปลอดภัยกว่า semantic เพราะไม่เสี่ยงคำตอบผิดบริบท)
+  let cacheKey = null;
+  try {
+    cacheKey = "v19:chat:" + (await sha256Hex(JSON.stringify({ system, messages, temperature, maxTokens })));
+    const hit = await env.KV?.get(cacheKey);
+    if (hit) {
+      const j = JSON.parse(hit);
+      if (j?.text) {
+        await recordUsage(env, "cache:chat", 0, false, 0, "hit").catch(() => {});
+        return { text: String(j.text), provider: "cache", cached: true };
+      }
+    }
+  } catch { /* KV ไม่พร้อม = ไม่ใช้ cache ไม่กระทบงาน */ }
+
   const providers = [groqProvider(env, model), geminiProvider(env, model), workersAIProvider(env, model)];
   const reasons = [];
   const t0 = Date.now();
@@ -178,7 +198,11 @@ async function chatModel(env, { system, messages, model = {}, temperature = 0.45
       //   และวัดเวลาตอบจริง (ms) มาด้วย เพื่อเทียบความเร็วระหว่าง provider
       const estTok = Math.round((String(system ?? "").length + messages.reduce((s, m) => s + String(m.content ?? "").length, 0) + String(text ?? "").length) / 3.5);
       await recordUsage(env, `${p.name}:${p.name === "groq" ? (model?.groq ?? "default") : p.name === "gemini" ? (model?.gemini ?? "gemini-2.0-flash") : "cf"}`, estTok, false, 0, `${Date.now() - t0}ms`);
-      if (text && String(text).trim()) return { text: String(text).trim(), provider: p.name };
+      if (text && String(text).trim()) {
+        const out = String(text).trim();
+        if (cacheKey) await env.KV?.put(cacheKey, JSON.stringify({ text: out }), { expirationTtl: 3600 }).catch(() => {});
+        return { text: out, provider: p.name };
+      }
       reasons.push(`${p.name}: ตอบกลับว่างเปล่า`);
     } catch (err) {
       console.error(`provider ${p.name} failed:`, err.message);
@@ -795,6 +819,24 @@ async function toolChat(env, { system, messages, tools, maxTokens = 2000, kind =
     if (zr) return zr;
   }
 
+  // ── ชั้น v19: Mistral / Gemini (OpenAI-compatible) — เพิ่มความจุฟรีเมื่อมี key ──
+  //   งานอัตโนมัติ: ใช้ก่อน Workers AI/Groq เพื่อเก็บโควตาของชั้นเร็วไว้ให้ผู้ใช้
+  //   งานผู้ใช้: ใช้หลัง Groq (เร็วก่อน) และหลัง Z.ai
+  const tryExtra = async (name, fn) => {
+    try {
+      const b = await canSpend(env, name);
+      if (!b.ok) { attempts.push(`${name}: งบวันนี้หมด (${b.used}/${b.cap})`); return null; }
+      const r = await fn(env, { system, messages, tools, maxTokens }, attempts, recordUsage);
+      return r || null;
+    } catch (e) { attempts.push(`${name}: ` + String(e.message).slice(0, 60)); return null; }
+  };
+  if (kind !== "user") {
+    const mr = await tryExtra("mistral", mistralToolLayer);
+    if (mr) return mr;
+    const gr = await tryExtra("gemini", geminiToolLayer);
+    if (gr) return gr;
+  }
+
   // ── ชั้น T1/T2: Workers AI (ผ่าน AI binding — ไม่กินโควตา Groq เลย) ──
   const wb = await canSpend(env, "workers-ai").catch(() => ({ ok: true }));
   if (env.AI && wb.ok) {
@@ -870,6 +912,14 @@ async function toolChat(env, { system, messages, tools, maxTokens = 2000, kind =
     } catch (err) {
       attempts.push(`${short}: ${String(err.message).slice(0, 80)}`);
     }
+  }
+
+  // งานผู้ใช้: หลัง Groq ไม่สำเร็จ → ลอง Mistral/Gemini (ถ้ามี key) ก่อน OpenRouter
+  if (kind === "user") {
+    const mr = await tryExtra("mistral", mistralToolLayer);
+    if (mr) return mr;
+    const gr = await tryExtra("gemini", geminiToolLayer);
+    if (gr) return gr;
   }
 
   // ── ชั้น T6 (v16 P2-1): OpenRouter :free — OpenAI-compatible สำรอง

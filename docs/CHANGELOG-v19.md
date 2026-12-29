@@ -1,0 +1,20 @@
+# CHANGELOG v19 — Model Router + ความจำ 4 ชั้น + รากฐาน TypeScript
+
+วันที่: 28 ธันวาคม 2026 · สถานะ: เฟส 1 (Router), เฟส 3 (progress note), เฟส 4 (ความจำ 4 ชั้น), เฟส 5 (ราก TS) ตามแผน v19
+
+## สิ่งที่ทำในรอบนี้
+- **Model Router (เฟส 1):** เพิ่ม adapter ของ Mistral และ Gemini (OpenAI-compatible) พร้อม budget/cooldown; เพิ่ม `src/ops/router.js` เป็นนโยบายเลือกผู้ให้บริการตามประเภทงาน (ผู้ใช้/อัตโนมัติ) และความเป็นส่วนตัวของข้อมูล; `/status` แสดงเส้นทางจริง
+- **Chat cache:** `chatModel` ใช้แคช exact-hash ใน KV 1 ชั่วโมง ลดการเรียกซ้ำของงานแผน/สรุป
+- **ความจำ 4 ชั้น (เฟส 4):** `rememberTier` แยก episodic/semantic/procedural ผ่าน RPC เดิม (ไม่ต้องแก้ฐานข้อมูล); `recall` กรองตาม kind ได้; system prompt มีบล็อก procedural memory แยกจากข้อเท็จจริง
+- **Progress note (เฟส 3):** session ตามแผนเขียนความคืบหน้า (`plan_progress_<date>`) ให้ session ถัดไป และบันทึกผลเป็น procedural memory
+- **TypeScript (เฟส 5 ส่วนราก):** เพิ่ม `tsconfig.json` (strict), `src/types/core.ts` และสคริปต์ `npm run typecheck` — พร้อมสำหรับการย้ายโมดูลทีละส่วน
+- **งบโควตา:** เพิ่มงบของ gemini/mistral (ค่าเริ่มต้น 300 request/วัน) และการจำแนกผู้ให้บริการใน ledger
+
+## สิ่งที่ยังไม่ได้ทำ (ตามแผน v19)
+- Event bus ด้วย Cloudflare Queues + Workflows (เฟส 2) — ยังใช้ DO alarm + DB ตามเดิม
+- การย้ายโค้ดทั้งหมดไป TypeScript (ต้องทีละโมดูลพร้อม contract tests)
+- ตารางความจำแยกชั้น (ใช้ RPC/kind เดิมไปก่อน เพราะยังไม่มีสิทธิ์ DDL)
+
+## หมายเหตุ
+- Gemini/Mistral จะเริ่มทำงานเมื่อเจ้าของระบบใส่ key (`/setconfig gemini_api_key`, `/setconfig mistral_api_key` หรือ secret)
+- ข้อมูลอ่อนไหวจะไม่ถูกส่งไปชั้นที่อาจใช้ข้อมูลฝึกโมเดล (ตาม `PRIVACY_SAFE` ใน router)

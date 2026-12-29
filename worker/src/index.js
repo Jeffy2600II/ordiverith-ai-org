@@ -641,6 +641,15 @@ async function handleCommandCore(interaction, env, ctx) {
           const parts = Object.entries(q.byProvider).map(([p, s]) => `${p} ${s.requests}/${q.budgets[p] ?? "?"}`);
           quotaLine = `📊 งบโควตาวันนี้: ${parts.length ? parts.join(" · ") : "ยังไม่มีการเรียก"} · งานอัตโนมัติ ${q.totalRequests}/${q.autoBudget}`;
         } catch { /* ไม่แสดงก็ไม่กระทบ /status */ }
+        // v19: แสดงเส้นทาง Model Router ตามนโยบายจริง (ผู้ใช้/อัตโนมัติ + ความเป็นส่วนตัว)
+        let routerLine = "🧭 Model Router: ยังไม่ทราบเส้นทาง";
+        try {
+          const { providerChain } = await import("./ops/router.js");
+          const u = providerChain(env, cfg, { kind: "user" });
+          const a = providerChain(env, cfg, { kind: "auto" });
+          routerLine = `🧭 Model Router — ผู้ใช้: ${u.order.join(" → ") || "ไม่มี provider"} · อัตโนมัติ: ${a.order.join(" → ") || "ไม่มี provider"}` +
+            (u.skipped.length ? `\n⬜ ยังไม่เปิด: ${u.skipped.join(", ")}` : "");
+        } catch { /* ไม่แสดงก็ไม่กระทบ /status */ }
         // v17 hotfix: สถานะ "ชั้นไหนพัก ตื่นกี่โมง" แบบเห็นเวลาไทยจริง — owner วินิจฉัยเองได้ว่าทำไมช้า
         let coolingLine = "🟢 ทุกชั้นโมเดลพร้อมใช้งาน";
         try {
@@ -659,6 +668,7 @@ async function handleCommandCore(interaction, env, ctx) {
             `\n${latencyLine}\n` +
             `${coolingLine}\n` +
             `${quotaLine}\n` +
+            `${routerLine}\n` +
             `${backupLine}\n` +
             `${env.SUPABASE_URL && env.SUPABASE_SERVICE_KEY ? openTasks ? "✅ Supabase ตอบได้" : "⚠️ Supabase เข้าถึงไม่ได้" : "⬜ Supabase ไม่ได้ตั้งค่า"}\n${setup}\n` +
             `งานค้าง: ${openTasks?.length ?? "?"} · รออนุมัติ: ${pending?.length ?? "?"} · ข้อผิดพลาดล่าสุด: ${errors?.length ?? "?"}\nดูภาพรวมทั้งหมดได้ที่หน้าเว็บแดชบอร์ดของระบบ`

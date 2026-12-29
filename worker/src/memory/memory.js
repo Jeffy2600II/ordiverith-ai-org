@@ -46,6 +46,21 @@ async function remember(env, m) {
   }
 }
 
+// ───────── v19: ความจำ 4 ชั้น (ใช้ RPC เดิม — ไม่ต้องแก้ฐานข้อมูล) ─────────
+//   working  = อยู่ใน context ปัจจุบัน (ไม่เก็บ)
+//   episodic = เหตุการณ์/บทสนทนาที่สรุปแล้ว (kind=episode, ttl สั้น)
+//   semantic = ข้อเท็จจริง/ความชอบ/ข้อตกลง (kind=fact/pref/decision)
+//   procedural = บทเรียน/กฎที่ทำงานได้จริง (kind=lesson/rule)
+const TIER_KIND = {
+  episodic: "episode",
+  semantic: "fact",
+  procedural: "lesson",
+};
+async function rememberTier(env, { tier = "semantic", scope = "team", role, user, text, key, importance, public: isPublic, ttlHours, sourceTask }) {
+  const kind = TIER_KIND[tier] || "fact";
+  return remember(env, { scope, role, user, kind, text, key, importance, public: isPublic, ttlHours: ttlHours ?? (tier === "episodic" ? 72 : undefined), sourceTask });
+}
+
 // ───────── ค้นความจำ + จัดอันดับเอง (ฝั่งโค้ด เพราะ RPC คืน top-k หยาบๆ) ─────────
 // ถอดสระ/วรรณยุกต์ไทยไม่ได้แต่ใช้ substring matching ร่วมกับ n-gram — เพียงพอสำหรับข้อความสั้น
 function normText(s) {
@@ -78,7 +93,7 @@ function scoreMemory(row, query) {
   return s;
 }
 
-async function recall(env, { q = "", role = "ceo", user = null, trusted = true, k = 6, poolSize = 40 } = {}) {
+async function recall(env, { q = "", role = "ceo", user = null, trusted = true, k = 6, poolSize = 40, kinds = null } = {}) {
   let rows;
   try {
     rows = (await rpc(env, "mem_recall", { p_q: clip(q, 200), p_role: role, p_user: user, p_trusted: !!trusted, p_k: poolSize })) ?? [];
@@ -87,7 +102,8 @@ async function recall(env, { q = "", role = "ceo", user = null, trusted = true, 
     return [];
   }
   if (!rows.length) return [];
-  return rows
+  const filtered = Array.isArray(kinds) && kinds.length ? rows.filter((r) => kinds.includes(r.kind)) : rows;
+  return filtered
     .map((r) => ({ ...r, _score: scoreMemory(r, q) }))
     .sort((a, b) => b._score - a._score)
     .slice(0, k);
@@ -138,6 +154,14 @@ async function buildMemoryBlock(env, { role, task, cfg, budgetChars = 2000 } = {
       out += `\n\nความจำระยะยาวที่เกี่ยวข้องกับงานนี้ (บันทึกจากอดีต — อาจล้าสมัย ถ้าขัดกับข้อมูลสดหรือคำพูดล่าสุดของผู้ใช้ ให้ถือของใหม่กว่าเสมอ และห้ามใช้ความจำเพียงลำพัดยืนยันว่าตอนนี้ "มี/ไม่มี" อะไร — เช็คของจริงด้วยเครื่องมือก่อน):\n${used.join("\n")}`;
     }
   }
+
+  // v19: procedural memory — บทเรียน/กฎที่เคยได้ผล (แยกจากข้อเท็จจริง เพื่อไม่ให้ปนกัน)
+  try {
+    const lessons = await recall(env, { q: goal, role, user: null, trusted: true, k: 4, kinds: ["lesson", "rule"] });
+    if (lessons.length) {
+      out += `\n\nบทเรียน/กฎที่เคยได้ผล (procedural memory — ใช้เป็นแนวทาง ไม่ใช่กฎเหล็ก):\n${lessons.map((l) => `- ${clip(l.mtext, 180)}`).join("\n")}`;
+    }
+  } catch { /* ไม่มีบทเรียน = ไม่แสดง */ }
 
   // งานรอบตรวจ (heartbeat/daily) ให้เห็นภาพรวมกิจกรรมล่าสุดของทั้งเซิร์ฟเวอร์ด้วย
   if (task.source === "heartbeat" || task.source === "daily") {
@@ -334,4 +358,4 @@ async function backupMemory(env) {
   }
 }
 
-export { remember, recall, buildMemoryBlock, extractUserId, extractUsername, nightlyMaintenance, backupMemory, scoreMemory, invalidateChannelFacts, invalidateGuildName, rpc as memRpc };
+export { remember, rememberTier, recall, buildMemoryBlock, extractUserId, extractUsername, nightlyMaintenance, backupMemory, scoreMemory, invalidateChannelFacts, invalidateGuildName, rpc as memRpc, TIER_KIND };

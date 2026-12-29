@@ -10,7 +10,7 @@ const ok = (name, cond, detail = "") => (cond ? PASS : FAIL).push(name + (detail
 const compat = readFileSync(new URL("../src/tools/providers-extra.js", import.meta.url), "utf8");
 ok("T5 Z.ai: อ่าน key จาก secret ZAI_API_KEY หรือ config zai_api_key", compat.includes('env: ["ZAI_API_KEY"], db: ["zai_api_key"]'));
 ok("T6 OpenRouter: อ่าน key จาก secret หรือ config openrouter_api_key", compat.includes('env: ["OPENROUTER_API_KEY"], db: ["openrouter_api_key"]'));
-ok("ไม่มี key = return false ผ่านเงียบ (ระบบหลักไม่พึ่งพอ)", /if \(!key\) return false;/.test(compat) && (compat.match(/if \(!key\) return false;/g) || []).length === 2);
+ok("ไม่มี key = return false ผ่านเงียบ (ระบบหลักไม่พึ่งพอ) — v19 มี 4 ชั้น", /if \(!key\) return false;/.test(compat) && (compat.match(/if \(!key\) return false;/g) || []).length === 4);
 ok("Z.ai endpoint ถูก (api.z.ai/api/paas/v4)", compat.includes("https://api.z.ai/api/paas/v4/chat/completions"));
 ok("OpenRouter endpoint ถูก + ส่ง HTTP-Referer/X-Title", compat.includes("https://openrouter.ai/api/v1/chat/completions") && compat.includes("X-Title"));
 ok("T5 โมเดล GLM Flash (ฟรีถาวร)", compat.includes("glm-4.5-flash"));

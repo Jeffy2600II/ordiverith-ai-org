@@ -181,9 +181,20 @@ async function runDuePlanSessions(env, now = new Date()) {
     return { mode, ran: 0, deferred: true };
   }
 
+  // v19 progress note: session ถัดไปอ่านความคืบหน้าของ session ก่อนหน้า (แบบ initializer/progress file)
+  let progressNote = "";
+  try {
+    const cfgNow = await getConfig(env).catch(() => ({}));
+    const raw = cfgNow[`plan_progress_${date}`];
+    if (raw) {
+      const j = JSON.parse(raw);
+      if (j?.summary) progressNote = `\n\nความคืบหน้าล่าสุดจาก session ก่อน: ${String(j.summary).slice(0, 400)}`;
+    }
+  } catch { /* ไม่มี progress = เริ่มใหม่ */ }
+
   const created = (await sb(env, "POST", "agent_tasks", {
     role: due.role,
-    goal: `${due.goal}\n\nเงื่อนไขความสำเร็จ (ต้องทำให้ได้): ${due.done_condition}`,
+    goal: `${due.goal}\n\nเงื่อนไขความสำเร็จ (ต้องทำให้ได้): ${due.done_condition}${progressNote}`,
     source: "plan",
   }, "return=representation").catch(() => null))?.[0];
   if (!created) {
@@ -192,9 +203,23 @@ async function runDuePlanSessions(env, now = new Date()) {
   }
   const r = await processTask(env, created.id, { budgetMs: 45e3 }).catch((e) => ({ done: false, error: String(e.message ?? e) }));
   const status = r?.done ? "done" : "failed";
-  await setPlanStatus(env, date, due, status, String(r?.text ?? r?.error ?? "").slice(0, 600));
+  const summary = String(r?.text ?? r?.error ?? "").slice(0, 600);
+  await setPlanStatus(env, date, due, status, summary);
   await audit(env, due.role, "v18:plan_session", { plan_id: due.id, status }, status === "done",
     `session ${due.slot_time} ${status}`).catch(() => {});
+  // v19: เขียน progress note ให้ session ถัดไป + บันทึกเป็น procedural memory
+  try {
+    await setConfig(env, `plan_progress_${date}`, JSON.stringify({
+      slot: due.slot_time, role: due.role, status, summary,
+      updatedAt: new Date().toISOString(),
+    })).catch(() => {});
+    const { rememberTier } = await import("../memory/memory.js");
+    await rememberTier(env, {
+      tier: "procedural", scope: "team", role: due.role,
+      text: `แผนวันที่ ${date} session ${due.slot_time} (${due.role}) ผล=${status}: ${summary.slice(0, 220)}`,
+      importance: status === "done" ? 3 : 4,
+    }).catch(() => {});
+  } catch { /* ไม่กระทบงานหลัก */ }
   return { mode, ran: 1, status };
 }
 

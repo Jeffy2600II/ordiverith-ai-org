@@ -1,1 +1,10 @@
-{ "name": "ordiverith-worker", "private": true, "type": "module", "scripts": { "check": "for f in src/*.js; do node --check $f; done", "test": "node --test test/*.test.mjs" } }
+{
+ "name": "ordiverith-worker",
+ "private": true,
+ "type": "module",
+ "scripts": {
+  "check": "for f in src/*.js; do node --check $f; done",
+  "test": "node --test test/*.test.mjs",
+  "typecheck": "npx -y -p typescript@5 tsc -p tsconfig.json"
+ }
+}

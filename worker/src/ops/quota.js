@@ -8,8 +8,8 @@
 // ═══════════════════════════════════════════════════════════════════════════
 import { sb, getConfig, setConfig } from "../data/store.js";
 
-const DEFAULT_BUDGETS = { zai: 800, "workers-ai": 300, groq: 80, openrouter: 40 };
-const KEY_MAP = { zai: "zai_requests_day", "workers-ai": "wai_requests_day", groq: "groq_requests_day", openrouter: "or_requests_day" };
+const DEFAULT_BUDGETS = { zai: 800, "workers-ai": 300, groq: 80, openrouter: 40, gemini: 300, mistral: 300 };
+const KEY_MAP = { zai: "zai_requests_day", "workers-ai": "wai_requests_day", groq: "groq_requests_day", openrouter: "or_requests_day", gemini: "gemini_requests_day", mistral: "mistral_requests_day" };
 const ZERO = () => ({ requests: 0, tokens: 0, neurons: 0, failures: 0 });
 
 // แปลงชื่อโมเดล → ผู้ให้บริการ (สำหรับบัญชีโควตา)
@@ -17,6 +17,8 @@ function providerOf(model) {
   const m = String(model ?? "").toLowerCase();
   if (!m || m === "provider_mesh_preflight") return null;
   if (m.includes("glm") || m.startsWith("zai") || m.includes("z.ai")) return "zai";
+  if (m.includes("gemini")) return "gemini";
+  if (m.includes("mistral") || m.includes("nemo")) return "mistral";
   if (m.startsWith("@cf") || m.includes("workers-ai")) return "workers-ai";
   if (m.includes("openrouter")) return "openrouter";
   if (m.includes("gpt-oss") || m.includes("qwen") || m.includes("groq")) return "groq";

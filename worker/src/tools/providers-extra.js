@@ -124,4 +124,57 @@ async function openRouterToolLayer(env, { system, messages, tools, maxTokens }, 
   return false;
 }
 
-export { zaiToolLayer, openRouterToolLayer, ZAI_MODELS, OR_FREE_MODELS };
+
+// ── ชั้น v19: Mistral (La Plateforme) — OpenAI-compatible, ฟรีจำนวนมากแต่ต้องมี key ──
+const MISTRAL_MODELS = ["mistral-small-latest", "open-mistral-nemo"];
+let MISTRAL_PAUSE_UNTIL = 0;
+async function mistralToolLayer(env, { system, messages, tools, maxTokens }, attempts, recordUsage) {
+  if (Date.now() < MISTRAL_PAUSE_UNTIL) return false;
+  const key = await getCfgValue(env, { env: ["MISTRAL_API_KEY"], db: ["mistral_api_key"] });
+  if (!key) return false;
+  for (const model of MISTRAL_MODELS) {
+    try {
+      const r = await openaiCompatToolCall(env, {
+        endpoint: "https://api.mistral.ai/v1/chat/completions",
+        apiKey: key, model, system, messages, tools, maxTokens, timeoutMs: 15_000,
+      });
+      if (r.message) {
+        if (recordUsage) await recordUsage(env, model, r.tokens, false, 0, `ms=${r.ms}`).catch(() => {});
+        return r;
+      }
+      attempts.push(`mistral/${model}: ตอบกลับว่าง`);
+    } catch (err) {
+      attempts.push(`mistral/${model}: ${String(err.message).slice(0, 90)}`);
+      if (err.status === 429 || err.status === 401 || err.status === 403) { MISTRAL_PAUSE_UNTIL = Date.now() + 10 * 60e3; break; }
+    }
+  }
+  return false;
+}
+
+// ── ชั้น v19: Gemini (OpenAI-compatible endpoint) — ฟรีแต่ข้อมูลอาจถูกใช้ฝึกโมเดล ──
+const GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"];
+let GEMINI_PAUSE_UNTIL = 0;
+async function geminiToolLayer(env, { system, messages, tools, maxTokens }, attempts, recordUsage) {
+  if (Date.now() < GEMINI_PAUSE_UNTIL) return false;
+  const key = await getCfgValue(env, { env: ["GEMINI_API_KEY"], db: ["gemini_api_key"] });
+  if (!key) return false;
+  for (const model of GEMINI_MODELS) {
+    try {
+      const r = await openaiCompatToolCall(env, {
+        endpoint: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        apiKey: key, model, system, messages, tools, maxTokens, timeoutMs: 15_000,
+      });
+      if (r.message) {
+        if (recordUsage) await recordUsage(env, model, r.tokens, false, 0, `ms=${r.ms}`).catch(() => {});
+        return r;
+      }
+      attempts.push(`gemini/${model}: ตอบกลับว่าง`);
+    } catch (err) {
+      attempts.push(`gemini/${model}: ${String(err.message).slice(0, 90)}`);
+      if (err.status === 429 || err.status === 401 || err.status === 403) { GEMINI_PAUSE_UNTIL = Date.now() + 10 * 60e3; break; }
+    }
+  }
+  return false;
+}
+
+export { zaiToolLayer, openRouterToolLayer, mistralToolLayer, geminiToolLayer, ZAI_MODELS, OR_FREE_MODELS, MISTRAL_MODELS, GEMINI_MODELS };
