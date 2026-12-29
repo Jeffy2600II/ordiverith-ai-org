@@ -18,3 +18,11 @@
 ## หมายเหตุ
 - Gemini/Mistral จะเริ่มทำงานเมื่อเจ้าของระบบใส่ key (`/setconfig gemini_api_key`, `/setconfig mistral_api_key` หรือ secret)
 - ข้อมูลอ่อนไหวจะไม่ถูกส่งไปชั้นที่อาจใช้ข้อมูลฝึกโมเดล (ตาม `PRIVACY_SAFE` ใน router)
+
+## v19.1–v19.2 (ต่อเนื่อง)
+- **Event queue:** สร้าง Cloudflare Queue `task-events` + producer/consumer; งานที่ถูกเลื่อน (โควตา) ถูกส่งเข้าคิวพร้อม delay ให้ประมวลผลซ้ำได้แบบ durable แม้ DO หลับ (ปลอดภัยเพราะ processTask ล็อกงาน)
+- **Kind-aware chat routing:** `chatModel` รับ `kind` — งานอัตโนมัติ (แผนงาน) เริ่มที่ชั้นฟรีที่มีความจุมากก่อน Groq; งานผู้ใช้เริ่มที่ Groq/Workers AI เพื่อความเร็ว
+- **Tick budget skip:** ถ้างบงานอัตโนมัติวันนี้หมด tick จะไม่คว้างานอัตโนมัติมาลองทีละงาน (งานผู้ใช้ยังผ่าน)
+- **แยกงบ user/auto:** ledger บันทึก `auto`/`user` แยกกัน; งานอัตโนมัติถูกคุมด้วยงบของตัวเองเท่านั้น (เดิมนับรวมทำให้ผู้ใช้กินงบอัตโนมัติ)
+- **ด่าน grounding ของแผน:** กรองแผนจาก AI ที่ไม่อ้างถึงโครงการ/งานระบบจริง (พบ hallucination ในแผน shadow วันแรก) — ถ้าไม่ผ่านใช้แผนสำรอง
+- **Contract tests:** เพิ่มชุดทดสอบข้อตกลง Worker↔Gateway↔Scheduler (17 ข้อ)
