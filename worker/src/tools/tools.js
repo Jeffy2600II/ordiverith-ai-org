@@ -15,7 +15,7 @@
 //   · submit_request แก้ลูปตาย (ส่งไปทบทวนแบบทีมที่ใช้เครื่องมือได้จริง)
 //   · v6: call_meeting (เสนอวาระที่ประชุม), broadcast_team (ช่องทางกลางภายใน)
 import { dc, sendMessage, dmUser } from "../platform/dc.js";
-import { sb, getConfig, audit, nudgeScheduler } from "../data/store.js";
+import { sb, getConfig, audit, nudgeScheduler } from "../data/store.ts";
 import { remember, recall, memRpc, invalidateChannelFacts } from "../memory/memory.js";
 import { createPending } from "../safety/approvals.js";
 import { describeAction, safeText } from "../safety/gate-output.js";
@@ -85,7 +85,7 @@ const DECOR_RE = /[^0-9a-z\u0e00-\u0e7f-]/i; // อักขระนอกเ�
 // v13 (ระยะ 3 — แก้ "ค้นช่องชื่อสวยไม่เจอ แล้ว AI ตอบว่าไม่มี"): normalize กลางผ่าน textnorm.js
 //   NFKC ยุบ fullwidth/เลขวงกลม + ตาราง small caps ที่ NFKC ไม่ครอบ (ᴡᴇʟᴄᴏᴍᴇ → welcome)
 //   หลักสำคัญ: ใช้เฉพาะ "สำเนาที่ใช้เทียบ" เท่านั้น ชื่อต้นฉบับ (c.name) ไม่ถูกแตะ
-import { normComparable } from "../data/textnorm.js";
+import { normComparable } from "../data/textnorm.ts";
 function normChan(s) {
   return normComparable(s);
 }

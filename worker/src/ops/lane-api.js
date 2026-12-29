@@ -1,7 +1,7 @@
 // worker/src/v12api.js — ปากประตู v12: endpoints ภายใน + คำสั่ง /v12 + watchdog รายชั่วโมง
 //   ทุก endpoint ใช้ x-internal-secret เหมือนเส้นอื่น (เรียกจากเทส/แดชบอร์ด/gateway ได้)
 //   คำสั่ง Discord /v12 สำหรับเจ้าของ: ดูสถานะ เปิด/ปิดเลน v12 สร้างงานทดสอบ จำลองโควตาหมด
-import { sb, getConfig, audit } from "../data/store.js";
+import { sb, getConfig, audit } from "../data/store.ts";
 import { createV12Job, v12Tick, v12Status, setV12, runWorkSession, quotaProbeTick, isV12On, V12_ROLES, V12_BUDGET, V12_DENY, loadState, saveState } from "./pipeline.js";
 import { postStaff } from "../tools/tools.js";
 

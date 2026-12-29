@@ -9,7 +9,7 @@
 //     · ชั้นที่ 3 Commit Gate   — การกระทำถาวรต้องพิมพ์ชื่อเป้าหมายยืนยัน (typed confirmation
 //       ตามแบบ GitHub Danger Zone) + snapshot สถานะทั้งช่องก่อนลบจริง (กู้ชื่อ/ตำแหน่ง/สิทธิ์ได้)
 //   กฎพอดี ไม่สะสม: กฎนี้แทนที่กฎเดิม "owner สั่งตรง = ทำทันที" ทั้งหมด — ลบกฎเก่าไม่ซ้อนทับ
-import { sb, getConfig, audit } from "../data/store.js";
+import { sb, getConfig, audit } from "../data/store.ts";
 import { dc, sendComponent } from "../platform/dc.js";
 import { TOOLS, resolveChannelFull } from "../tools/tools.js";
 import { describeAction } from "./gate-output.js";

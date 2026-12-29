@@ -1,41 +1,32 @@
-// scheduler.js — v15 (27 ธ.ค. 2026) Self-Scheduling Core
+// worker/src/ops/clock.ts — v15 (27 ธ.ค. 2026) Self-Scheduling Core
 // ═══════════════════════════════════════════════════════════════════════════
 // แบบแผน v15 สายเสาที่ 4: แทน "ตื่นทุก 5 นาทีตามตารางตายตัว (288 ครั้ง/วัน แม้ไม่มีงาน)"
 // ด้วย Durable Object ที่ "คำนวณเวลาตื่นครั้งถัดไปจากงานจริง" แล้ว setAlarm เฉพาะจุดนั้น
-//
-// หลักฐานสนับสนุน (วิจัยรอบ v15):
-//   · Cloudflare docs (ธ.ค. 2026): DO SQLite ฟรี 100K req/วัน + alarm นับเป็น row written เพียง 1 —
-//     เหมาะกับงานจับเวลาพอดี · Cron Triggers ไม่ programmatic (ตายตัว) ขณะที่ alarm ตั้งได้จากใน DO
-//   · สถิติ production: ส่วนใหญ่ของ 288 ตื่น/วัน ไม่มีงานใหม่เลย = ยิง Supabase + request เปล่า
-//
-// การทำงาน:
-//   · wake() — คำนวณเวลาตื่นถัดไปจาก 3 แหล่ง: (1) งาน pending ที่ใกล้ not_before ที่สุด
-//     (2) ตารางประจำ (heartbeat/nightly/probe โควตา) (3) ขอบสุดท้าย MAX_GAP (กัน DO หลับนานเกิน)
-//     แล้ว setAlarm จุดเดียว — ตื่น 1 ครั้ง ทำงานให้เสร็จ แล้ววางปลุกใหม่เอง
-//   · alarm() — ตื่น → เรียก /internal/tick ของ worker หลัก (ประมวลงานเท่าที่มี) → wake() ใหม่
-//   · ping(whenMs) — ใครก็ได้ (งานจบ/คิวใหม่/interaction) ขอให้ตื่นเร็วกว่าที่วางไว้
-//   · safety net: cron ของ worker (เหลือ */30) ยังยิง /internal/tick เป็นระยะ กัน DO หลับถาวร
-//
-// โควตาฟรีที่ใช้ (ตรวจแล้ว): alarm 1 ครั้ง = 1 row written (เพดาน 100K/วัน — เราใช้ <500)
+// v18: MAX_GAP 15 นาที → 6 ชม. (ลดการตื่นเปล่า) · v19: ย้ายเป็น TypeScript แบบ strict
 // ═══════════════════════════════════════════════════════════════════════════
+import type { Env } from "../types/core.js";
 
-const MAX_GAP_MS = 6 * 3600e3;      // v18: ตื่นขอบสุดท้ายทุก 6 ชม. (เดิม 15 นาที — ทำให้ตื่น 96 ครั้ง/วันโดยไม่มีงาน)
-const MIN_GAP_MS = 20e3;           // ห้ามตื่นถี่กว่านี้ (กัน busy-loop เผา request)
-const REGULAR_CHECKS = [];          // ตารางประจำถูกอ่านจาก config แทน hard-code (ดู computeNextWake)
+const MAX_GAP_MS = 6 * 3600e3;      // v18: ตื่นขอบสุดท้ายทุก 6 ชม. (เดิม 15 นาที = 96 ครั้ง/วันโดยไม่มีงาน)
+const MIN_GAP_MS = 20e3;            // ห้ามตื่นถี่กว่านี้ (กัน busy-loop เผา request)
+
+interface PeekResponse { nextTaskAt?: string | null; regularAt?: string | null }
 
 export class SchedulerDO {
-  constructor(state, env) {
+  state: DurableObjectState;
+  env: Env;
+
+  constructor(state: DurableObjectState, env: Env) {
     this.state = state;
     this.env = env;
   }
 
   // หน้าต่าง fetch สำหรับเรียกจาก worker หลัก: POST /wake | /ping | GET /status
-  async fetch(request) {
+  async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
     if (path === "/wake" || path === "/") return new Response(JSON.stringify(await this.wake()));
     if (path === "/ping") {
-      const body = await request.json().catch(() => ({}));
+      const body = (await request.json().catch(() => ({}))) as { whenMs?: number };
       return new Response(JSON.stringify(await this.ping(body.whenMs)));
     }
     if (path === "/status") {
@@ -46,24 +37,23 @@ export class SchedulerDO {
   }
 
   // ── คำนวณเวลาตื่นถัดไปจากของจริง แล้วตั้งปลุกจุดเดียว ──
-  async wake() {
+  async wake(): Promise<{ nextWakeAt: string }> {
     const now = Date.now();
     let nextAt = now + MAX_GAP_MS; // ขอบสุดท้ายเสมอ (DO ฟรีไม่ควรเงียบนานเกิน)
 
-    // (1) งาน pending ที่ใกล้ที่สุด — ถาม worker หลักผ่าน /internal/scheduler-peek (ไม่ต้องมี SUPABASE_KEY ใน DO)
+    // (1) งาน pending ที่ใกล้ที่สุด — ถาม worker หลักผ่าน /internal/scheduler-peek
     try {
-      const base = this.env.WORKER_BASE || "https://ordiverith-ai-csuite.nontakorn2600.workers.dev";
+      const base = String(this.env.WORKER_BASE ?? "https://ordiverith-ai-csuite.nontakorn2600.workers.dev");
       const r = await fetch(new URL("/internal/scheduler-peek", base).href, {
         headers: { "x-internal-secret": this.env.INTERNAL_SECRET ?? "" },
         signal: AbortSignal.timeout(5e3),
       });
       if (r.ok) {
-        const j = await r.json();
+        const j = (await r.json()) as PeekResponse;
         if (j.nextTaskAt) {
           const t = Date.parse(j.nextTaskAt);
           if (Number.isFinite(t)) nextAt = Math.min(nextAt, t);
         }
-        // ตารางประจำ (heartbeat ฯลฯ) — มาจาก config ของ worker หลัก (cd/hb schedule)
         if (j.regularAt) {
           const t = Date.parse(j.regularAt);
           if (Number.isFinite(t)) nextAt = Math.min(nextAt, t);
@@ -78,9 +68,9 @@ export class SchedulerDO {
   }
 
   // ขอให้ตื่นเร็วกว่าที่วางไว้ (เช่น มีงานใหม่เข้า/งานจบพร้อม continue)
-  async ping(whenMs) {
+  async ping(whenMs?: number): Promise<{ woke: boolean; nextWakeAt: string | null }> {
     const now = Date.now();
-    const target = Number.isFinite(whenMs) && whenMs > now ? whenMs : now + MIN_GAP_MS;
+    const target = Number.isFinite(whenMs) && (whenMs as number) > now ? (whenMs as number) : now + MIN_GAP_MS;
     const cur = await this.state.storage.getAlarm();
     if (!cur || target < cur) {
       await this.state.storage.setAlarm(target);
@@ -90,14 +80,15 @@ export class SchedulerDO {
   }
 
   // ── ตื่นจริง: สั่ง worker หลักประมวลงาน → วางปลุกใหม่ ──
-  async alarm() {
+  async alarm(): Promise<void> {
     try {
-      const base = this.env.WORKER_BASE || "https://ordiverith-ai-csuite.nontakorn2600.workers.dev";
-    const r = await fetch(new URL("/internal/tick", base).href, {
+      const base = String(this.env.WORKER_BASE ?? "https://ordiverith-ai-csuite.nontakorn2600.workers.dev");
+      const r = await fetch(new URL("/internal/tick", base).href, {
         method: "POST",
         headers: { "x-internal-secret": this.env.INTERNAL_SECRET ?? "" },
         signal: AbortSignal.timeout(25e3), // ใกล้เคียงงบ CPU ของ cron เดิม
       });
+      void r;
     } catch { /* tick พัง → วางปลุกใหม่แล้วลองรอบหน้า (งานไม่หาย — status=open อยู่ใน DB) */ }
     await this.wake();
   }

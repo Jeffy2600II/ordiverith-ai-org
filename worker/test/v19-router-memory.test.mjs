@@ -1,7 +1,7 @@
 // test/v19-router-memory.test.mjs — Model Router + ความจำ 4 ชั้น + cache + progress note
 import { readFileSync } from "node:fs";
-import { providerChain, availableProviders } from "../src/ops/router.js";
-import { providerOf, DEFAULT_BUDGETS } from "../src/ops/quota.js";
+import { providerChain, availableProviders } from "../src/ops/router.ts";
+import { providerOf, DEFAULT_BUDGETS } from "../src/ops/quota.ts";
 import { TIER_KIND } from "../src/memory/memory.js";
 
 const PASS = [], FAIL = [];
@@ -50,8 +50,10 @@ const loopSrc = readFileSync(new URL("../src/conversation/loop.js", import.meta.
 ok("queue: wrangler มี producer/consumer ของ task-events", wranglerSrc.includes('binding = "TASK_EVENTS"') && wranglerSrc.includes('queue = "task-events"'));
 ok("queue: งานเลื่อนถูกส่งเข้าคิวด้วย delay", loopSrc.includes("TASK_EVENTS?.send") && loopSrc.includes("delaySeconds"));
 ok("queue: worker มี consumer handler", idxSrc.includes("async queue(batch, env, ctx)") && idxSrc.includes('b?.type === "task.deferred"'));
-const quotaSrc = readFileSync(new URL("../src/ops/quota.js", import.meta.url), "utf8");
-ok("quota: แยกงบ user/auto ได้ (v19.1)", quotaSrc.includes('kind === "user" ? "user" : "auto"') && quotaSrc.includes("r.auto != null"));
+ok("queue: งานยาว (task.run) ผ่าน consumer 15 นาที — แก้ waitUntil 30 วิ", idxSrc.includes('"task.run"') && readFileSync(new URL("../src/org/autonomy.js", import.meta.url), "utf8").includes("env.TASK_EVENTS?.send"));
+ok("planner: session แผนส่งเข้า queue + ปิดสถานะหลังจบ", plannerSrc.includes("queued: true") && plannerSrc.includes("setPlanStatusBySlot"));
+const quotaSrc = readFileSync(new URL("../src/ops/quota.ts", import.meta.url), "utf8");
+ok("quota: แยกงบ user/auto ได้ (v19.1)", quotaSrc.includes('kind === "user" ? "user" : "auto"') && quotaSrc.includes(".auto != null"));
 ok("mesh: ส่ง kind ไปบันทึกโควตา", meshSrc.includes("QUOTA_KIND"));
 ok("planner: มีด่าน grounding กันแผน hallucinate", plannerSrc.includes("isGrounded") && plannerSrc.includes("plan_ungrounded"));
 

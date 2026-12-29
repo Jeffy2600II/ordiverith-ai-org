@@ -7,7 +7,7 @@
 //   อัตโนมัติ (แบบ deterministic ไม่ต้องรอโมเดล) → รายงานความคืบหน้า → done/dropped พร้อมผล
 //
 // ตาราง: agent_initiatives (migration 0008) — tasks = [{role,goal,status}] เป็นแหล่งความจริงเดียว
-import { sb, getConfig, setConfig, audit } from "../data/store.js";
+import { sb, getConfig, setConfig, audit } from "../data/store.ts";
 import { sendMessage } from "../platform/dc.js";
 import { safeText } from "../safety/gate-output.js";
 

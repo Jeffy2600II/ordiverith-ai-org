@@ -16,7 +16,7 @@
 //   · agent_config['v12_enabled']      'on'/'off' — สวิตช์ dual-lane
 //   · agent_audit(tool='v12:*')        บันทึกทุกการตัดสินใจของ v12
 // ═══════════════════════════════════════════════════════════════════════
-import { sb, getConfig, setConfig, audit } from "../data/store.js";
+import { sb, getConfig, setConfig, audit } from "../data/store.ts";
 import { processTask } from "../conversation/loop.js";
 import { chatModel } from "../mesh/mesh.js";
 import { postStaff } from "../tools/tools.js";

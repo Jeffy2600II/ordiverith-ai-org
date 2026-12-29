@@ -1,9 +1,9 @@
 // test/v18-self-planning.test.mjs — ชุดทดสอบ v18 Self-Planning + Quota Governor
 // เกณฑ์จากรายงาน v18: "AI วางแผนเอง + ปลุกเฉพาะจุด + งบโควตาแยกผู้ใช้/อัตโนมัติ"
 import { readFileSync } from "node:fs";
-import { computeNextWake, AUTO_MIN_GAP_MS } from "../src/ops/wake.js";
+import { computeNextWake, AUTO_MIN_GAP_MS } from "../src/ops/wake.ts";
 import { normalizePlan, defaultPlan, ictToUtc } from "../src/org/planner.js";
-import { providerOf, budgetFor, autoBudgetFor, DEFAULT_BUDGETS } from "../src/ops/quota.js";
+import { providerOf, budgetFor, autoBudgetFor, DEFAULT_BUDGETS } from "../src/ops/quota.ts";
 
 const PASS = [], FAIL = [];
 const ok = (name, cond, detail = "") => (cond ? PASS : FAIL).push(name + (detail ? ` — ${detail}` : ""));
@@ -56,7 +56,7 @@ ok("งบอัตโนมัติเริ่มต้น 40 request/วั�
 
 // ═══ 4) การเสียบเข้าระบบ (static patterns) ═══
 const idx = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
-const clock = readFileSync(new URL("../src/ops/clock.js", import.meta.url), "utf8");
+const clock = readFileSync(new URL("../src/ops/clock.ts", import.meta.url), "utf8");
 const wrangler = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
 const auto = readFileSync(new URL("../src/org/autonomy.js", import.meta.url), "utf8");
 const loop = readFileSync(new URL("../src/conversation/loop.js", import.meta.url), "utf8");
@@ -68,7 +68,7 @@ ok("index: scheduler-peek ใช้ computeNextWake", idx.includes("computeNextW
 ok("index: เลิกจำกัด nextTaskAt ที่ now+60s", !idx.includes("Date.now() + 60e3"));
 ok("clock: DO MAX_GAP 6 ชม. (เดิม 15 นาที = 96 ครั้ง/วัน)", clock.includes("6 * 3600e3"));
 ok("wrangler: cron เหลือรายชั่วโมง", wrangler.includes('crons = ["0 * * * *"]'));
-ok("autonomy: สร้างแผนวันละครั้ง (08:00 ไทย)", auto.includes("ensureDailyPlan") && auto.includes("getUTCHours() === 1"));
+ok("autonomy: สร้างแผนวันละครั้ง (v19.2: ทุก tick เมื่อยังไม่มีแผน — กันซ้ำใน ensureDailyPlan)", auto.includes("ensureDailyPlan"));
 ok("autonomy: ทำงานตามแผนหลังประมวลงาน open", auto.includes("runDuePlanSessions"));
 ok("autonomy: โหมด plan ลดรอบตรวจเดิมเหลือรายสัปดาห์", auto.includes('cfgNow.autonomy_mode === "plan"') && auto.includes('["weekly_plan", "weekly_review", "weekly_learning", "daily"]'));
 ok("loop: งานอัตโนมัติตรวจงบก่อนเรียกโมเดล", loop.includes("autoBudgetLeft(env)") && loop.includes("v18:auto_deferred"));

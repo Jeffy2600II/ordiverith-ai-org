@@ -1,6 +1,6 @@
-import { trim as _ } from "../data/text.js";
-import { getConfig, setConfig, sb, audit } from "../data/store.js";
-import { recordQuota, providerOf, canSpend } from "../ops/quota.js"; // v18 Quota Governor
+import { trim as _ } from "../data/text.ts";
+import { getConfig, setConfig, sb, audit } from "../data/store.ts";
+import { recordQuota, providerOf, canSpend } from "../ops/quota.ts"; // v18 Quota Governor
 import { zaiToolLayer, openRouterToolLayer, mistralToolLayer, geminiToolLayer } from "../tools/providers-extra.js"; // v16/v19: ชั้นสำรอง Z.ai/OpenRouter/Mistral/Gemini
 let LIVE_CFG = {};
 let QUOTA_KIND = "auto"; // v19.1: ชนิดงานของ call ปัจจุบัน (user/auto) สำหรับแยกงบโควตา

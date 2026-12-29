@@ -291,7 +291,7 @@ function guardOut(text, { maxLen = MAX_LEN } = {}) {
 async function safeText(env, text, { maxLen, where = "out" } = {}) {
   const r = guardOut(text, { maxLen });
   if (r.changed && env) {
-    const { audit } = await import("../data/store.js");
+    const { audit } = await import("../data/store.ts");
     audit(env, "system", `outguard:${where}`, { notes: r.notes }, true, r.notes.join(",")).catch(() => {});
   }
   return r.text;

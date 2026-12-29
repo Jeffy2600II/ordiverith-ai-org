@@ -17,12 +17,12 @@
 //   · เลิกจด episode ถาม-ตอบ (ต้นเหตุที่คำถามเดิมได้คำตอบเดิมเป๊ะ)
 //   · ส่ง requester ให้การ์ดอนุมัติ + บันทึกเฉพาะ "บันทึกการลงมือ" ไม่ใช่คำตอบ
 import { chatModel, toolChat, explainError, providersReadyCheck, meshCoolingSnapshot } from "../mesh/mesh.js";
-import { audit, nudgeScheduler } from "../data/store.js"; // v14 ระยะ 1: บันทึก trace เวลาต่องาน (ms)
+import { audit, nudgeScheduler } from "../data/store.ts"; // v14 ระยะ 1: บันทึก trace เวลาต่องาน (ms)
 import { PERSONAS, buildSystemPrompt, moodLine } from "./persona.js";
 import { guardedExec, schemaToolsFor, postStaff, delegateResultGate, actionResultGate, BOUNCE_MARKER } from "../safety/gate-action.js";
-import { sb, getConfig, setConfig } from "../data/store.js";
+import { sb, getConfig, setConfig } from "../data/store.ts";
 import { editOriginal, sendChannelMulti, editOriginalSmart } from "../platform/cards.js";
-import { trim } from "../data/text.js";
+import { trim } from "../data/text.ts";
 import { dc } from "../platform/dc.js";
 import { runV2, DELETE_CH } from "./planner.js";
 import { buildMemoryBlock, extractUserId, extractUsername } from "../memory/memory.js";
@@ -559,7 +559,7 @@ async function processTask(env, taskId, opts) {
   //   เหตุผล: โควตาฟรีมีจำกัด ผู้ใช้ต้องได้คำตอบก่อนงานที่ระบบสร้างเอง (รายงาน v18 ข้อ 5.4)
   if (!["owner", "member"].includes(String(locked.source ?? ""))) {
     try {
-      const { autoBudgetLeft } = await import("../ops/quota.js");
+      const { autoBudgetLeft } = await import("../ops/quota.ts");
       const budget = await autoBudgetLeft(env);
       if (!budget.ok) {
         const waitMs = 2 * 3600e3; // พัก 2 ชม. แล้วลองใหม่ — ไม่ปิดงานทิ้ง

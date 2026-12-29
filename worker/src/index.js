@@ -6,12 +6,12 @@
 //   · บริบทบทสนทนา = ข้อความจริงล่าสุดในช่อง Discord (gateway ส่งมา) — เลิกดึงจาก DB
 //   · แดชบอร์ดเว็บพื้นฐาน (GET /) — ดูสถานะ AI ทำงานไหม ทำอะไร ตามที่ owner สั่ง
 //   · คำสั่ง /meetings — ดูผลที่ประชุมล่าสุด · v7: /initiatives — ดูโครงการบริษัทขับเคลื่อนตัวเอง
-import { verifyDiscordSignature } from "./data/signature.js";
+import { verifyDiscordSignature } from "./data/signature.ts";
 import { selfTest, groqProbe, providersProbe, meshCoolingSnapshot } from "./mesh/mesh.js";
 import { resolveRole } from "./conversation/persona.js";
 import { editOriginal } from "./platform/cards.js";
 import { dc, triggerTyping, postStatus, editStatus } from "./platform/dc.js";
-import { sb, getConfig, nudgeScheduler } from "./data/store.js";
+import { sb, getConfig, nudgeScheduler } from "./data/store.ts";
 import { processTask } from "./conversation/loop.js";
 import { tick } from "./org/autonomy.js";
 import { GATEWAY_CODE } from "./platform/gateway.js";
@@ -27,7 +27,8 @@ import { recentInitiatives, describeInitiativeRow } from "./org/initiatives.js";
 import { handleDashboard } from "./ops/panel.js";
 import { handleV12Internal, v12Command, maybeV12Tick } from "./ops/lane-api.js";
 import { proactiveTick } from "./org/signals.js"; // v14 ระยะ 7: Signal Watcher
-import { SchedulerDO } from "./ops/clock.js";
+import { SchedulerDO } from "./ops/clock.ts";
+import { MaintenanceFlow } from "./ops/flows.ts"; // v19: งานหลายขั้น resume ได้
 
 // ─── Endpoint ภายใน (เรียกจาก gateway บน Render — ต้องมี INTERNAL_SECRET) ───
 async function handleInternal(request, env, ctx, url) {
@@ -72,7 +73,7 @@ async function handleInternal(request, env, ctx, url) {
   //   · งานที่ยังไม่ถึงเวลา → ปลุกเมื่อถึงเวลานั้นจริง ๆ · แผนงาน → ปลุกตาม slot
   if (url.pathname === "/internal/scheduler-peek") {
     try {
-      const { computeNextWake } = await import("./ops/wake.js");
+      const { computeNextWake } = await import("./ops/wake.ts");
       const { pendingPlans } = await import("./org/planner.js");
       const now = new Date();
       const [tasks, plans] = await Promise.all([
@@ -636,7 +637,7 @@ async function handleCommandCore(interaction, env, ctx) {
         // v18: สรุปงบโควตาวันนี้ (บัญชีจาก quota ledger / config fallback)
         let quotaLine = "📊 งบโควตาวันนี้: ยังไม่มีข้อมูล";
         try {
-          const { quotaSummary } = await import("./ops/quota.js");
+          const { quotaSummary } = await import("./ops/quota.ts");
           const q = await quotaSummary(env);
           const parts = Object.entries(q.byProvider).map(([p, s]) => `${p} ${s.requests}/${q.budgets[p] ?? "?"}`);
           quotaLine = `📊 งบโควตาวันนี้: ${parts.length ? parts.join(" · ") : "ยังไม่มีการเรียก"} · งานอัตโนมัติ ${q.totalRequests}/${q.autoBudget}`;
@@ -644,7 +645,7 @@ async function handleCommandCore(interaction, env, ctx) {
         // v19: แสดงเส้นทาง Model Router ตามนโยบายจริง (ผู้ใช้/อัตโนมัติ + ความเป็นส่วนตัว)
         let routerLine = "🧭 Model Router: ยังไม่ทราบเส้นทาง";
         try {
-          const { providerChain } = await import("./ops/router.js");
+          const { providerChain } = await import("./ops/router.ts");
           const u = providerChain(env, cfg, { kind: "user" });
           const a = providerChain(env, cfg, { kind: "auto" });
           routerLine = `🧭 Model Router — ผู้ใช้: ${u.order.join(" → ") || "ไม่มี provider"} · อัตโนมัติ: ${a.order.join(" → ") || "ไม่มี provider"}` +
@@ -787,12 +788,22 @@ export default {
   },
   // v19: consumer ของคิวงานเลื่อน — ประมวลงานที่ถึงเวลาแบบ durable (กัน DO หลับ/หลุด alarm)
   async queue(batch, env, ctx) {
+    // v19.2: queue consumer มีเวลาถึง 15 นาที/batch — จุดที่ถูกต้องของงาน tool-loop ยาว
+    //   (tick เดิมใช้ waitUntil ซึ่งถูกฆ่าที่ ~30 วิ = ต้นเหตุงานอัตโนมัติค้างข้ามวัน)
     for (const m of batch.messages) {
       try {
         const b = JSON.parse(m.body);
-        if (b?.type === "task.deferred" && b.id) {
+        if ((b?.type === "task.deferred" || b?.type === "task.run") && b.id) {
           const { processTask } = await import("./conversation/loop.js");
-          await processTask(env, Number(b.id), { budgetMs: 45e3 });
+          await processTask(env, Number(b.id), { budgetMs: 9e4 });
+          // งานแผน: อัปเดตสถานะ session ให้เสร็จ/ล้มเหลวหลังประมวลผลจบ
+          if (b?.plan?.date && b?.plan?.slotTime) {
+            try {
+              const { setPlanStatusBySlot } = await import("./org/planner.js");
+              const row = (await sb(env, "GET", `agent_tasks?id=eq.${Number(b.id)}&select=status&limit=1`).catch(() => []))?.[0];
+              await setPlanStatusBySlot(env, b.plan.date, b.plan.slotTime, row?.status === "done" ? "done" : "failed", "");
+            } catch { /* อัปเดตแผนไม่ได้ = ไม่กระทบงานหลัก */ }
+          }
         }
       } catch (e) {
         console.error("queue task failed:", e.message);
@@ -817,3 +828,5 @@ export default {
 
 // v15: Durable Object ตัวจับเวลาหลัก (bindings ชื่อ SCHEDULER ใน wrangler/metadata)
 export { SchedulerDO };
+// v19: Workflow งานบ้านกลางคืน (bindings ชื่อ MAINT_FLOW)
+export { MaintenanceFlow };

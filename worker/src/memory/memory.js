@@ -11,7 +11,7 @@
 //   + รอบกลางคืน: รวมโน้ตเก่าเป็นสรุป (compact) + ล้างหมดอายุ (maintain)
 //
 // หมายเหตุสำคัญ: sb_secret key เข้าตาราง agent_memory ตรงๆ ไม่ได้ (RLS) ต้องผ่าน RPC mem_*
-import { sb, getConfig, setConfig, audit } from "../data/store.js";
+import { sb, getConfig, setConfig, audit } from "../data/store.ts";
 import { chatModel } from "../mesh/mesh.js";
 
 // ───────── RPC wrapper ─────────

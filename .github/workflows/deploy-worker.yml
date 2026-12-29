@@ -14,10 +14,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Run worker test suite
+      - name: Run worker test suite (typecheck + tests)
         working-directory: worker
         run: |
           npm install --no-audit --no-fund
+          npm run typecheck
           npm test
       - uses: cloudflare/wrangler-action@v3
         with:

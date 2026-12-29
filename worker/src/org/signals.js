@@ -14,7 +14,7 @@
 //
 // ทุก action ที่ตามมายังผ่าน Safety Layer v13 เหมือนเดิมทุกชั้น — ที่นี่แค่ "เสนอ" เท่านั้น
 
-import { sb, getConfig, setConfig, audit } from "../data/store.js";
+import { sb, getConfig, setConfig, audit } from "../data/store.ts";
 import { postStaff } from "../tools/tools.js";
 
 // ── Ask-Human: การ์ดถามเจ้าของด้วยปุ่มตัวเลือก (ผ่าน pending system เดิม = มี audit/ปุ่ม veto ครบ) ──

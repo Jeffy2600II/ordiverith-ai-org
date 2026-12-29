@@ -22,14 +22,14 @@
 //   ศุกร์  10:00 UTC (17:00 ไทย) CEO สรุปผลรายสัปดาห์
 //   00:00–08:00 ไทย: ทีมพัก (งานบ้านกลั่นความจำ+สำรองสมอง 03:00 ไทย 20:00 UTC เหมือนเดิม)
 //   + รอบวิจัย 09:00 UTC (16:00 ไทย) จ-ศ หมุนตำแหน่ง (ดู research.js)
-import { sb, getConfig, setConfig, audit } from "../data/store.js";
+import { sb, getConfig, setConfig, audit } from "../data/store.ts";
 import { dc } from "../platform/dc.js";
 import { COMMANDS, COMMANDS_VERSION } from "../platform/commands.js";
 import { processTask } from "../conversation/loop.js";
 import { flushDigest } from "../tools/tools.js"; // v16: digest แจ้งเตือนรวมก้อน
 import { processMeetingTask } from "./meetings.js";
 import { postStaff } from "../safety/gate-action.js";
-import { pingSupabase } from "../data/store.js";
+import { pingSupabase } from "../data/store.ts";
 import { refreshGroqModels } from "../mesh/mesh.js";
 import { nightlyMaintenance, backupMemory } from "../memory/memory.js";
 import { researchTick } from "../memory/research.js";
@@ -73,11 +73,12 @@ async function tick(env, now = Date.now()) {
   // v7: บริษัทไม่รองาน — โครงการ active ที่หยุดนิ่งเกิน 3 วัน ระบบเตือนเจ้าของเอง
   await pushStaleInitiatives(env).catch((err) => console.error("stale initiative push failed:", err.message));
 
-  // v18 Self-Planning: สร้างแผนวันนี้ 1 ครั้ง/วัน (08:00 ไทย) — โหมด legacy ข้ามทั้งหมด
-  if (time.getUTCHours() === 1 && time.getUTCMinutes() < 5) {
+  // v18/v19.2 Self-Planning: สร้างแผนวันนี้เมื่อยังไม่มี (เดิมเฉพาะต้นชั่วโมง 01:00 UTC —
+  //   เปิดระบบกลางวัน = ไม่มีแผนทั้งวัน) · ensureDailyPlan กันซ้ำเอง + มีด่าน grounding
+  try {
     const { ensureDailyPlan } = await import("./planner.js");
     await ensureDailyPlan(env, time).catch((err) => console.error("plan create failed:", err.message));
-  }
+  } catch { /* planner โหลดไม่ได้ = ข้าม */ }
 
   // ประมวลผลงาน open (เรียง owner ก่อน — ตอบคนจริงให้เร็วที่สุด)
   // v6: งาน source='meeting' = ที่ประชุมลงมติ (ถามความเห็น 5 ตำแหน่ง) — แยกเส้นทางจากงานสนทนา
@@ -117,7 +118,7 @@ async function tick(env, now = Date.now()) {
   // v19: ถ้างบงานอัตโนมัติวันนี้หมด ไม่ต้องคว้างานอัตโนมัติมาลองทีละงาน (ประหยัด DB/เวลา)
   //   งานผู้ใช้ (owner/member) ยังผ่านเสมอเพราะเป็นลำดับแรก
   try {
-    const { autoBudgetLeft } = await import("../ops/quota.js");
+    const { autoBudgetLeft } = await import("../ops/quota.ts");
     const budget = await autoBudgetLeft(env);
     if (!budget.ok) {
       const before = open.length;
@@ -137,6 +138,10 @@ async function tick(env, now = Date.now()) {
   //   · ค้าง > 60 นาที → ปิดเป็น failed พร้อมคำอธิบาย (งานสนทนาไม่ควรค้างข้ามคืน)
   await relieveStuckChats(env).catch((err) => console.error("relieve stuck chats failed:", err.message));
 
+  // v19.2 (แก้ root cause งานค้างข้ามวัน): ctx.waitUntil ของ tick ถูกฆ่าที่ ~30 วิ หลังตอบ response
+  //   → งานที่ประมวล >30 วิ (ทุกงาน tool-loop) ตายกลางทางและรีสตาร์ตใหม่เรื่อย ๆ
+  //   วิธีแก้: ส่งงานเข้า Cloudflare Queue แทน — consumer มีเวลาถึง 15 นาทีต่อ batch
+  //   (fallback: ไม่มี binding TASK_EVENTS = รัน inline แบบเดิม เผื่อ deploy เก่า)
   for (const task of open ?? []) {
     if (task.source === "meeting") {
       // ที่ประชุม: ล็อกงานกันซ้ำ แล้วถามความเห็นครบ 5 ตำแหน่ง + ลงมติ + การ์ดผล
@@ -145,6 +150,8 @@ async function tick(env, now = Date.now()) {
         const r = await processMeetingTask(env, claimed).catch((e) => ({ done: true, text: `ที่ประชุมล้มเหลว: ${e.message}` }));
         await sb(env, "PATCH", `agent_tasks?id=eq.${task.id}`, { status: "done", result: String(r.text ?? "").slice(0, 500), locked_until: null, history: [] }, "return=minimal").catch(() => {});
       }
+    } else if (env.TASK_EVENTS?.send) {
+      await env.TASK_EVENTS.send({ type: "task.run", id: task.id }).catch((e) => console.error("queue send failed:", e.message));
     } else {
       await processTask(env, task.id, { budgetMs: 6e4 });
     }
@@ -213,6 +220,16 @@ async function nightlyJob(env, time) {
   const last = cfg.mem_last_nightly ? Date.parse(cfg.mem_last_nightly) : 0;
   if (last && Date.now() - last < 20 * 36e5) return;
   await setConfig(env, "mem_last_nightly", new Date().toISOString());
+  // v19: ถ้ามี Workflows binding ให้ยกงานบ้านทั้งก้อนไปรันแบบ resume ได้ (ตายกลางทาง = ทำต่อ)
+  if (env.MAINT_FLOW?.create) {
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      await env.MAINT_FLOW.create({ id: `nightly-${today}` });
+      return; // workflow ทำงานเบื้องหลัง — ไม่รันซ้ำใน cron
+    } catch (e) {
+      console.error("workflow create failed (fallback to direct):", e.message);
+    }
+  }
   await nightlyMaintenance(env);
   // สำรอง "สมอง" (config + สถานะงาน + ความจำทั้งหมด) ไป KV/R2 ทุกคืน — เก็บย้อนหลัง 7 วัน
   await backupMemory(env).catch((err) => console.error("backup failed:", err.message));

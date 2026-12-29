@@ -6,9 +6,9 @@
 //   · ความปลอดภัย: ถ้าตั้ง secret DASH_KEY ต้องเปิดพร้อม ?key=... เท่านั้น (แนะนำให้ตั้ง)
 //   · ไม่แสดงคำตอบเก่าของ AI (เราไม่เก็บแล้ว) — แสดงเฉพาะ "งานอะไร เข้าสถานะอะไร เมื่อไร"
 // v7 (21 ธ.ค. 2026): เพิ่มส่วน "โครงการบริษัทขับเคลื่อนตัวเอง" + การ์ดนับ "โครงการเดินหน้า"
-import { sb, getConfig } from "../data/store.js";
+import { sb, getConfig } from "../data/store.ts";
 import { permissionsSummary } from "../org/permissions.js";
-import { quotaSummary } from "../ops/quota.js"; // v18: งบโควตาบนแดชบอร์ด
+import { quotaSummary } from "../ops/quota.ts"; // v18: งบโควตาบนแดชบอร์ด
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const ago = (iso) => {

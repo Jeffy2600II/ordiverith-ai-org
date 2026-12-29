@@ -13,7 +13,7 @@
 //   5) มติผ่าน + ญัตติระบุ "การกระทำ" เสี่ยงสูง → หน้าต่างยืนยันให้ owner กด (ไม่มีการทำอัตโนมัติ)
 //
 // ตาราง: agent_meetings (วาระ) + agent_meeting_votes (ความเห็นรายตำแหน่ง) — migration 0006
-import { sb, getConfig, audit } from "../data/store.js";
+import { sb, getConfig, audit } from "../data/store.ts";
 import { chatModel } from "../mesh/mesh.js";
 import { PERSONAS, buildSystemPrompt } from "../conversation/persona.js";
 import { recall } from "../memory/memory.js";

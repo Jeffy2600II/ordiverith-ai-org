@@ -17,7 +17,7 @@
 //                denials: [{signature, reason, count, last_at}] }
 //   เหตุผลที่เก็บใน config ไม่ใช่ตารางใหม่: อ่านถี่ (ทุก guardedExec) — cache 60 วิทำให้ถูกมาก,
 //   เขียนน้อย (เฉพาะตอน owner กดปุ่ม) และ dashboard/เทสอ่านได้ทันทีผ่าน getConfig เดิม
-import { getConfig, setConfig, sb, audit } from "../data/store.js";
+import { getConfig, setConfig, sb, audit } from "../data/store.ts";
 import { postStaff } from "../tools/tools.js";
 
 // ───────── ชั้นที่ 1: อนุญาตชั่วคราวมีอายุ ─────────

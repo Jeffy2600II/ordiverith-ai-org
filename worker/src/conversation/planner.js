@@ -4,7 +4,7 @@
 // กติกาใหม่ v13 (รายงานวิจัย ระยะ 1): ทุกคำสั่งลบ/แก้โครงสร้าง ไหลเข้า "การ์ด preview ที่มีเป้าหมายเต็ม"
 //   เสมอ (createGuardedPending ใน safety.js) — owner ตัดสินใจจากข้อมูลจริง แล้วพิมพ์ยืนยันอีกชั้น
 //   ฟีเจอร์เดิมที่ยังใช้: แคชสถานะ KV, planner 1 คำขอ, verifyDeletes, trace → agent_audit
-import { sb, getConfig, audit } from "../data/store.js";
+import { sb, getConfig, audit } from "../data/store.ts";
 import { dc } from "../platform/dc.js";
 import { PERSONAS, buildSystemPrompt } from "./persona.js";
 import { TOOLS, postStaff } from "../tools/tools.js";

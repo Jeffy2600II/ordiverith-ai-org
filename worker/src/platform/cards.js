@@ -3,7 +3,7 @@
 //   · editOriginalSmart — interaction card ส่งก้อนแรก + ก้อนที่เหลือส่งต่อในช่อง (ข้าม 2,000 chars ได้)
 //   · sendChannelMulti — ส่งข้อความยาวเป็นหลายข้อความต่อเนื่อง (กันเติม "…" = จุดๆๆ ตามที่ owner รายงาน)
 //   · Discord จำกัด 2,000 ตัวอักษร/ข้อความ + interaction token 15 นาที (เอกสารทางการ)
-import { trim as clipText, splitSmart } from "../data/text.js";
+import { trim as clipText, splitSmart } from "../data/text.ts";
 
 async function postWebhook(env, payload) {
   if (!env.DISCORD_WEBHOOK_URL) {

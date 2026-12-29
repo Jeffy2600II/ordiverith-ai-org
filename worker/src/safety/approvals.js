@@ -6,7 +6,7 @@
 //   · ⛔ ไม่มีการทำอัตโนมัติ — รอจนกว่า owner จะกดปุ่มเท่านั้น (ค้าง 6 ชม. → เตือน 1 ครั้ง)
 //   · ปุ่มถูกจัดการใน index.js (interaction type 3) — custom_id = "ap:<id>" | "vt:<id>"
 //   · card_message_id เก็บไว้เพื่อ "ล็อคการ์ด" ตอนตัดสินผ่านคำสั่ง /approve /veto ด้วย
-import { sb, getConfig, audit } from "../data/store.js";
+import { sb, getConfig, audit } from "../data/store.ts";
 import { dc, sendComponent } from "../platform/dc.js";
 import { describeAction } from "./gate-output.js";
 import { approvalCard, decidedApprovalCard } from "../platform/ui.js";

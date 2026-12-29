@@ -5,7 +5,7 @@
 //   ด่าน "ชื่อซ้ำ" ยังตรวจเสมอ (กันสร้างช่องเดิมซ้ำสอง) — แต่โดนซ้ำจะแนะนำใช้ช่องเดิม ไม่ใช่ห้ามเฉยๆ
 // v6 (20 ธ.ค. เย็น): กิจกรรมที่ AI ริเริ่มเองต้องมี "แผน" จดไว้ก่อนเสมอ (owner กำหนด: ทุกอย่างต้องมีแผน)
 import { dc } from "../platform/dc.js";
-import { getConfig, setConfig, audit } from "../data/store.js";
+import { getConfig, setConfig, audit } from "../data/store.ts";
 import { execTool, toolsFor, schemaToolsFor, describeTools, postStaff } from "../tools/tools.js";
 import { recall } from "../memory/memory.js";
 

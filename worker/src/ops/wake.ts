@@ -1,4 +1,4 @@
-// worker/src/ops/wake.js — v18 Self-Planning Core: คำนวณเวลาปลุกครั้งถัดไปจาก "งานจริง + แผนงาน"
+// worker/src/ops/wake.ts — v18 Self-Planning Core: คำนวณเวลาปลุกครั้งถัดไปจาก "งานจริง + แผนงาน"
 // ═══════════════════════════════════════════════════════════════════════════
 // ปัญหาที่แก้ (รายงาน v18 ข้อ 5.2): scheduler-peek เดิมจำกัด nextTaskAt ด้วย now+60s เสมอ
 //   → SchedulerDO ตื่นราว 1,440 ครั้ง/วันเมื่อมีงานค้าง แม้งานจะทำในอีกหลายชั่วโมง
@@ -8,14 +8,29 @@
 //   · งานที่ยังไม่ถึง not_before → ปลุกเมื่อถึงเวลานั้นจริง ๆ (ไม่มี cap 60 วินาที)
 //   · แผนงาน (agent_plans) → ปลุกเมื่อถึง slot ของ session ที่ยังไม่ทำ
 //   · ไม่มีอะไรเลย → null (DO ใช้ขอบ MAX_GAP ของตัวเอง + cron safety net)
+// v19: ย้ายจาก wake.js เป็น TypeScript แบบ strict
 // ═══════════════════════════════════════════════════════════════════════════
 
-const USER_SOURCES = new Set(["owner", "member"]);
-const AUTO_MIN_GAP_MS = 30 * 60e3; // งานอัตโนมัติ: ระยะห่างขั้นต่ำระหว่างการปลุก
-const PLAN_MIN_GAP_MS = 60e3;      // แผนงาน: อย่างน้อย 1 นาที (กัน busy-loop ตอน slot เพิ่งผ่าน)
+export interface WakeTaskRow {
+  source?: string | null;
+  not_before?: string | null;
+  locked_until?: string | null;
+}
+export interface WakePlanRow {
+  slot_time?: string | null;
+}
 
-function computeNextWake({ tasks = [], plans = [], nowMs = Date.now(), autoMinGapMs = AUTO_MIN_GAP_MS }) {
-  let next = null;
+const USER_SOURCES = new Set(["owner", "member"]);
+export const AUTO_MIN_GAP_MS = 30 * 60e3; // งานอัตโนมัติ: ระยะห่างขั้นต่ำระหว่างการปลุก
+const PLAN_MIN_GAP_MS = 60e3;             // แผนงาน: อย่างน้อย 1 นาที (กัน busy-loop ตอน slot เพิ่งผ่าน)
+
+export function computeNextWake({ tasks = [], plans = [], nowMs = Date.now(), autoMinGapMs = AUTO_MIN_GAP_MS }: {
+  tasks?: WakeTaskRow[];
+  plans?: WakePlanRow[];
+  nowMs?: number;
+  autoMinGapMs?: number;
+}): string | null {
+  let next: number | null = null;
   const nowIso = new Date(nowMs).toISOString();
   const today = nowIso.slice(0, 10);
 
@@ -41,4 +56,4 @@ function computeNextWake({ tasks = [], plans = [], nowMs = Date.now(), autoMinGa
   return next === null ? null : new Date(next).toISOString();
 }
 
-export { computeNextWake, AUTO_MIN_GAP_MS, USER_SOURCES };
+export { USER_SOURCES };

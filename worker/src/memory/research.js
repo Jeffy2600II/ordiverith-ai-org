@@ -11,7 +11,7 @@
 //   3) CAPABILITY CHECK  ทดสอบความสามารถโมเดลหลัก อาทิตย์ละครั้ง (09:00 ไทย)
 //      4 โจทย์มาตรฐาน (คำนวณ / JSON / อ่านภาษาไทย / ทำตามคำสั่ง) → คะแนนเข้า agent_audit
 //      + สรุปเป็นความจำ → เห็นแนวโน้มว่าโมเดล/การปรับ prompt ดีขึ้นหรือแย่ลง
-import { getConfig, setConfig, audit } from "../data/store.js";
+import { getConfig, setConfig, audit } from "../data/store.ts";
 import { chatModel } from "../mesh/mesh.js";
 import { remember } from "./memory.js";
 import { postStaff } from "../tools/tools.js";

@@ -5,7 +5,7 @@
 // ออกแบบ: วิเคราะห์ด้วย "โค้ดล้วน" (ไม่ใช้โมเดล — งบ 0 token) แล้วเก็บรายงานลง KV
 //   + สร้างงานปรับปรุงให้ตำแหน่งที่เกี่ยวข้อง (ครั้งเดียวต่อสัปดาห์ กันซ้ำ)
 
-import { sb, getConfig, setConfig, audit } from "../data/store.js";
+import { sb, getConfig, setConfig, audit } from "../data/store.ts";
 
 // วิเคราะห์ audit 7 วันล่าสุด → ตัวเลขจริงทั้ง 5 มิติ
 async function analyzeWeekly(env) {

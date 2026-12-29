@@ -40,3 +40,9 @@ queue = "task-events"
 queue = "task-events"
 max_batch_size = 5
 max_retries = 2
+
+# v19: งานหลายขั้นที่ resume ได้ (กลั่นความจำ + สำรองสมองกลางคืน) — แพลนฟรี 3,000 steps/วัน
+[[workflows]]
+name = "maintenance-flow"
+binding = "MAINT_FLOW"
+class_name = "MaintenanceFlow"

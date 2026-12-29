@@ -9,9 +9,9 @@
 // ที่เก็บ: ตาราง agent_plans (migration 0010) — ถ้ายังไม่ได้ติดตั้ง จะเก็บใน
 //   agent_config คีย์ plan_<วันที่> (JSON array) เพื่อให้ทำงานได้ทันที
 // ═══════════════════════════════════════════════════════════════════════════
-import { sb, getConfig, setConfig, audit } from "../data/store.js";
+import { sb, getConfig, setConfig, audit } from "../data/store.ts";
 import { processTask } from "../conversation/loop.js";
-import { autoBudgetLeft } from "../ops/quota.js";
+import { autoBudgetLeft } from "../ops/quota.ts";
 
 const ROLES = new Set(["ceo", "coo", "cto", "cmo", "chro"]);
 const MAX_SESSIONS = 4;
@@ -182,19 +182,31 @@ async function runDuePlanSessions(env, now = new Date()) {
   const date = now.toISOString().slice(0, 10);
   const hhmm = now.toISOString().slice(11, 16);
   const plans = await readPlans(env, date);
+  // v19.2: เก็บกวาด session ที่ติด "running" นานเกิน 30 นาที (processTask ตายกลางทาง) → ปิดเป็น failed
+  //   ไม่งั้น session นั้นค้างตลอดวันและ runDuePlanSessions รอแต่ session ถัดไป
+  const staleCutoff = Date.now() - 30 * 60e3;
+  for (const p of plans) {
+    if (p.status === "running" && (p.claimedAt ?? p.claimed_at ? Date.parse(String(p.claimedAt ?? p.claimed_at)) < staleCutoff : true)) { // ไม่มี claimed = มาจากก่อน v19.2 — ถือว้า stale
+      await setPlanStatus(env, date, p, "failed", "session ค้าง running เกิน 30 นาที — ปิดอัตโนมัติให้ session ถัดไปเดินต่อ");
+      p.status = "failed";
+      await audit(env, String(p.role ?? "system"), "v19:plan_stale_closed", { slot: p.slot_time }, true,
+        `ปิด session ${p.slot_time} ที่ค้าง running`).catch(() => {});
+    }
+  }
   const due = plans.filter((p) => p.status === "planned" && p.slot_time && p.slot_time <= hhmm)
     .sort((a, b) => String(a.slot_time).localeCompare(String(b.slot_time)))[0];
   if (!due) return { mode, ran: 0 };
 
   // claim (กันทำซ้ำระหว่าง isolate)
   if (await plansTable(env)) {
-    const claimed = (await sb(env, "PATCH", `agent_plans?id=eq.${due.id}&status=eq.planned`, { status: "running" }, "return=representation").catch(() => null))?.[0];
+    const claimed = (await sb(env, "PATCH", `agent_plans?id=eq.${due.id}&status=eq.planned`, { status: "running", claimed_at: new Date().toISOString() }, "return=representation").catch(() => null))?.[0];
     if (!claimed) return { mode, ran: 0 };
   } else {
     const all = await readPlans(env, date);
     const target = all.find((p) => p.id === due.id);
     if (!target || target.status !== "planned") return { mode, ran: 0 };
     target.status = "running";
+    target.claimedAt = new Date().toISOString();
     await writePlans(env, date, all);
   }
 
@@ -224,6 +236,12 @@ async function runDuePlanSessions(env, now = new Date()) {
   if (!created) {
     await setPlanStatus(env, date, due, "planned");
     return { mode, ran: 0 };
+  }
+  // v19.2: ส่งงานเข้า queue (consumer มีเวลา 15 นาที) แทนการรันใน tick ที่ถูกฆ่าที่ ~30 วิ
+  //   fallback: ไม่มี queue = รัน inline แบบเดิม
+  if (env.TASK_EVENTS?.send) {
+    await env.TASK_EVENTS.send({ type: "task.run", id: created.id, plan: { date, slotTime: due.slot_time } }).catch(() => {});
+    return { mode, ran: 1, queued: true };
   }
   const r = await processTask(env, created.id, { budgetMs: 45e3 }).catch((e) => ({ done: false, error: String(e.message ?? e) }));
   const status = r?.done ? "done" : "failed";
@@ -270,4 +288,11 @@ async function pendingPlans(env, now = new Date()) {
   return plans.filter((p) => p.status === "planned" && p.slot_time).slice(0, 5);
 }
 
-export { normalizePlan, defaultPlan, ensureDailyPlan, runDuePlanSessions, pendingPlans, ictToUtc };
+async function setPlanStatusBySlot(env, date, slotTime, status, result) {
+  const all = await readPlans(env, date);
+  const target = all.find((p) => String(p.slot_time) === String(slotTime));
+  if (!target) return;
+  await setPlanStatus(env, date, target, status, result);
+}
+
+export { normalizePlan, defaultPlan, ensureDailyPlan, runDuePlanSessions, pendingPlans, ictToUtc, setPlanStatusBySlot };

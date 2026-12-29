@@ -98,7 +98,7 @@ import { execSync } from "node:child_process";
 const SRC = new URL("../src/ops/pipeline.js", import.meta.url).pathname;
 let code = readFileSync(SRC, "utf-8");
 code = code
-  .replace('import { sb, getConfig, setConfig, audit } from "../data/store.js";', 'const sb = (...a) => globalThis.__V12DEPS.sb(...a); const getConfig = (...a) => globalThis.__V12DEPS.getConfig(...a); const setConfig = (...a) => globalThis.__V12DEPS.setConfig(...a); const audit = (...a) => globalThis.__V12DEPS.audit(...a);')
+  .replace('import { sb, getConfig, setConfig, audit } from "../data/store.ts";', 'const sb = (...a) => globalThis.__V12DEPS.sb(...a); const getConfig = (...a) => globalThis.__V12DEPS.getConfig(...a); const setConfig = (...a) => globalThis.__V12DEPS.setConfig(...a); const audit = (...a) => globalThis.__V12DEPS.audit(...a);')
   .replace('import { processTask } from "../conversation/loop.js";', 'const processTask = (...a) => globalThis.__V12DEPS.processTask(...a);')
   .replace('import { chatModel } from "../mesh/mesh.js";', 'const chatModel = (...a) => globalThis.__V12DEPS.chatModel(...a);')
   .replace('import { postStaff } from "../tools/tools.js";', 'const postStaff = (...a) => globalThis.__V12DEPS.postStaff(...a);');

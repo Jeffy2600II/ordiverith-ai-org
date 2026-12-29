@@ -38,7 +38,7 @@ async function currentServerName(env) {
   } catch { /* KV พัง → config */ }
   try {
     if (env) {
-      const { getConfig } = await import("../data/store.js");
+      const { getConfig } = await import("../data/store.ts");
       const cfg = await getConfig(env, true).catch(() => ({}));
       if (cfg?.guild_name) return String(cfg.guild_name);
     }
@@ -62,7 +62,7 @@ async function computeMood(env) {
   let mood = "steady"; // default: ปกติ
   try {
     const since = new Date(Date.now() - 24 * 36e5).toISOString();
-    const { sb } = await import("../data/store.js");
+    const { sb } = await import("../data/store.ts");
     const rows = await sb(env, "GET",
       `agent_audit?created_at=gte.${since}&select=result&limit=1000`).catch(() => []);
     const audits = Array.isArray(rows) ? rows : [];

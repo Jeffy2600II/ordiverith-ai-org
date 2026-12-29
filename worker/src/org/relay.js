@@ -16,7 +16,7 @@
 //     user_ctx: { user_id, display_name, channel_id, channel_name, source } }
 //   + walk-to-root: ปีน parent chain ไปหาบริบทผู้ใช้ตั้งต้นเมื่องานกลางไม่มีเอง
 //     (A มอบให้ B มอบต่อ C — C ต้องยังรู้ว่าผู้ใช้ตัวจริงคือใคร)
-import { sb } from "../data/store.js";
+import { sb } from "../data/store.ts";
 
 // ───────── ดึงบริบทผู้ใช้จากงานต้นทาง (พร้อมเดินขึ้น parent chain) ─────────
 // คืน null ถ้าไม่มีบริบทผู้ใช้จริงเลย (งานภายใน เช่น heartbeat/ประชุม)

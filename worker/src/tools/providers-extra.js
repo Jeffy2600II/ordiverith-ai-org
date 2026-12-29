@@ -13,7 +13,7 @@ async function getCfgValue(env, cfgKeys) {
     if (env?.[k]) return env[k];
   }
   try {
-    const { getConfig } = await import("../data/store.js");
+    const { getConfig } = await import("../data/store.ts");
     for (const k of cfgKeys.db) {
       const v = await getConfig(env, k).catch(() => null);
       if (v) return v;

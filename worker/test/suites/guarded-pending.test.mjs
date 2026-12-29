@@ -56,7 +56,7 @@ check("โมดัล commit: custom_id=cfm:42 + ช่อง confirm_name", mo
 check("โมดัลบอกชื่อที่ต้องพิมพ์", (modal.data.components[0].components[0].label || "").includes("ᴡᴇʟᴄᴏᴍᴇ"));
 
 console.log("═══ 4. NFKC + small caps — ค้นชื่อสวยเจอ (ใช้ normComparable ของจริง) ═══");
-import { normComparable } from "../../src/data/textnorm.js";
+import { normComparable } from "../../src/data/textnorm.ts";
 check("small caps ᴡᴇʟᴄᴏᴍᴇ → 'welcome' (เดิมหายเป็นสตริงว่าง)", normComparable("ᴡᴇʟᴄᴏᴍᴇ") === "welcome", `ได้ "${normComparable("ᴡᴇʟᴄᴏᴍᴇ")}"`);
 check("fullwidth ｗｅｌｃｏｍｅ → 'welcome'", normComparable("ｗｅｌｃｏｍｅ") === "welcome");
 check("เลขวงกลม ① → '1' (NFKC)", normComparable("①") === "1", `ได้ "${normComparable("①")}"`);
@@ -86,7 +86,7 @@ import { readFileSync } from "fs";
 const v2src = readFileSync(new URL("../../src/conversation/planner.js", import.meta.url), "utf8");
 const agentSrc = readFileSync(new URL("../../src/conversation/loop.js", import.meta.url), "utf8");
 const toolsSrc = readFileSync(new URL("../../src/tools/tools.js", import.meta.url), "utf8");
-const textnormSrc = readFileSync(new URL("../../src/data/textnorm.js", import.meta.url), "utf8");
+const textnormSrc = readFileSync(new URL("../../src/data/textnorm.ts", import.meta.url), "utf8");
 check("v2.js: ไม่มี executeCalls(direct: true) อีกต่อไป", !v2src.includes("direct: true"));
 check("v2.js: fast-path เดิมถูกแทนที่ด้วย createGuardedPending", v2src.includes("createGuardedPending") && !/fastPlan\(goal, st\);\s*\);\s*const ex = await executeCalls/.test(v2src));
 check("v2.js: explicitlyAsked ถูกปลดระวาง", !v2src.includes("explicitlyAsked(goal, call, st)"));
