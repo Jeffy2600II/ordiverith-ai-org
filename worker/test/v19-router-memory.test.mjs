@@ -45,6 +45,11 @@ ok("planner: เขียน progress note ให้ session ถัดไป", p
 ok("planner: บันทึกผลเป็น procedural memory", plannerSrc.includes('tier: "procedural"'));
 ok("memory: recall กรองตาม kind ได้ (procedural แยกจาก fact)", memSrc.includes("kinds") && memSrc.includes('["lesson", "rule"]'));
 ok("/status: แสดงเส้นทาง Model Router", idxSrc.includes("Model Router"));
+const wranglerSrc = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+const loopSrc = readFileSync(new URL("../src/conversation/loop.js", import.meta.url), "utf8");
+ok("queue: wrangler มี producer/consumer ของ task-events", wranglerSrc.includes('binding = "TASK_EVENTS"') && wranglerSrc.includes('queue = "task-events"'));
+ok("queue: งานเลื่อนถูกส่งเข้าคิวด้วย delay", loopSrc.includes("TASK_EVENTS?.send") && loopSrc.includes("delaySeconds"));
+ok("queue: worker มี consumer handler", idxSrc.includes("async queue(batch, env, ctx)") && idxSrc.includes('b?.type === "task.deferred"'));
 
 // ═══ สรุป ═══
 console.log(`\n═══ v19 router+memory: ผ่าน ${PASS.length} · พัง ${FAIL.length} ═══`);

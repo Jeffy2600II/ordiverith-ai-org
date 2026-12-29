@@ -785,6 +785,22 @@ export default {
     const interaction = JSON.parse(rawBody);
     return Response.json(await routeInteraction(interaction, env, ctx));
   },
+  // v19: consumer ของคิวงานเลื่อน — ประมวลงานที่ถึงเวลาแบบ durable (กัน DO หลับ/หลุด alarm)
+  async queue(batch, env, ctx) {
+    for (const m of batch.messages) {
+      try {
+        const b = JSON.parse(m.body);
+        if (b?.type === "task.deferred" && b.id) {
+          const { processTask } = await import("./conversation/loop.js");
+          await processTask(env, Number(b.id), { budgetMs: 45e3 });
+        }
+      } catch (e) {
+        console.error("queue task failed:", e.message);
+      }
+      m.ack();
+    }
+  },
+
   async scheduled(event, env, ctx) {
     // v15 Self-Scheduling Core: cron กลายเป็น safety net (*/30) — หน้าที่จริงคือ "ปลุก DO"
     //   ให้ DO คำนวณเวลาตื่นถัดไปจากงานจริง (งาน pending ใกล้สุด) แล้ว setAlarm เฉพาะจุดนั้น

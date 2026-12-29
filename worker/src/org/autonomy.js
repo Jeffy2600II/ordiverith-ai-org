@@ -114,6 +114,23 @@ async function tick(env, now = Date.now()) {
     open.push(...rest);
   }
 
+  // v19: ถ้างบงานอัตโนมัติวันนี้หมด ไม่ต้องคว้างานอัตโนมัติมาลองทีละงาน (ประหยัด DB/เวลา)
+  //   งานผู้ใช้ (owner/member) ยังผ่านเสมอเพราะเป็นลำดับแรก
+  try {
+    const { autoBudgetLeft } = await import("../ops/quota.js");
+    const budget = await autoBudgetLeft(env);
+    if (!budget.ok) {
+      const before = open.length;
+      for (let i = open.length - 1; i >= 0; i--) {
+        if (!["owner", "member"].includes(String(open[i].source ?? ""))) open.splice(i, 1);
+      }
+      if (before !== open.length) {
+        await audit(env, "system", "v19:auto_budget_skip", { used: budget.used, cap: budget.cap }, true,
+          `ข้ามงานอัตโนมัติ ${before - open.length} งานเพราะงบ ${budget.used}/${budget.cap}`).catch(() => {});
+      }
+    }
+  } catch { /* quota พัง = ประมวลผลตามเดิม */ }
+
   // v10b: งานสนทนาคนจริงที่ค้างนานผิดปกติ — เตือน/ปิดให้ กันผู้ใช้เห็น "กำลังคิด" ตลอดไป
   //   (เคสจริงงาน #282: gate พังทำให้ค้าง open ผู้ใช้รอไม่รู้จบ — แม้จะแก้ gate แล้ว ก็ต้องมีสายตัดสำรอง)
   //   · ค้าง > 20 นาที และยังไม่เคยแจ้ง → โพสต์ที่ช่องผู้ใช้ว่า "ยังทำอยู่ ห้ามรอหน้าจอ"

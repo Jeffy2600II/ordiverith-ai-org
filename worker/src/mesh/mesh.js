@@ -156,7 +156,7 @@ async function sha256Hex(text) {
   return [...new Uint8Array(buf)].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
 
-async function chatModel(env, { system, messages, model = {}, temperature = 0.45, maxTokens = 1100 }) {
+async function chatModel(env, { system, messages, model = {}, temperature = 0.45, maxTokens = 1100, kind = "user" }) {
   // v19 semantic-lite cache: คำถามซ้ำ (แผน/สรุป/รายงาน) ไม่เรียกโมเดลซ้ำ — เก็บใน KV 1 ชม.
   //   ใช้ exact hash ของ system+messages+พารามิเตอร์ (ปลอดภัยกว่า semantic เพราะไม่เสี่ยงคำตอบผิดบริบท)
   let cacheKey = null;
@@ -172,7 +172,10 @@ async function chatModel(env, { system, messages, model = {}, temperature = 0.45
     }
   } catch { /* KV ไม่พร้อม = ไม่ใช้ cache ไม่กระทบงาน */ }
 
-  const providers = [groqProvider(env, model), geminiProvider(env, model), workersAIProvider(env, model)];
+  // v19: งานอัตโนมัติ (kind="auto") เริ่มที่ชั้นฟรีที่มีความจุมากก่อน เพื่อเก็บโควตา Groq ไว้ให้ผู้ใช้
+  const providers = kind === "auto"
+    ? [geminiProvider(env, model), mistralProvider(env, model), workersAIProvider(env, model), groqProvider(env, model)]
+    : [groqProvider(env, model), geminiProvider(env, model), workersAIProvider(env, model)];
   const reasons = [];
   const t0 = Date.now();
   LIVE_CFG = await loadCooldowns(env);
@@ -610,6 +613,28 @@ function geminiProvider(env, model = {}) {
       );
       if (!res.ok) throw new Error(`gemini ${res.status}`);
       return (await res.json()).candidates?.[0]?.content?.parts?.[0]?.text;
+    },
+  };
+}
+
+function mistralProvider(env, model = {}) {
+  const key = env.MISTRAL_API_KEY || LIVE_CFG.mistral_api_key;
+  return {
+    name: "mistral",
+    available: !!key,
+    async call({ system, messages, temperature, maxTokens }) {
+      const res = await withTimeout(fetch("https://api.mistral.ai/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+        body: JSON.stringify({
+          model: model?.mistral ?? "mistral-small-latest",
+          messages: [{ role: "system", content: system }, ...messages],
+          temperature, max_tokens: maxTokens,
+        }),
+      }), 20e3);
+      if (!res.ok) throw new Error(`mistral ${res.status}`);
+      const j = await res.json();
+      return j?.choices?.[0]?.message?.content ?? "";
     },
   };
 }

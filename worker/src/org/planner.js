@@ -128,6 +128,7 @@ async function ensureDailyPlan(env, now = new Date()) {
       system: "คุณคือ Planner ของทีม AI บริษัท สร้างแผนงานที่ทำได้จริงและตรวจสอบได้ ตอบเป็น JSON เท่านั้น",
       messages: [{ role: "user", content: prompt }],
       maxTokens: 1200,
+      kind: "auto", // v19: งานวางแผนเป็นงานอัตโนมัติ — ใช้ชั้นฟรีที่มีความจุมากก่อน Groq
     });
     sessions = normalizePlan(r?.text ?? r);
   } catch (e) {

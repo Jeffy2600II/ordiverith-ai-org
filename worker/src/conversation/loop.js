@@ -329,6 +329,11 @@ async function runChat(env, task, { budgetMs = 24e3 } = {}) {
           last_error: `[no-model] ${String(err.message ?? "").slice(0, 300)}`,
         }, "return=minimal").catch(() => {});
         nudgeScheduler(env, Date.now() + nextOpenMs).catch(() => {}); // v15: ปลุกตอนโควตารีเซ็ตพอดี
+        // v19: ส่งงานเข้าคิวด้วย (durable แม้ DO หลับ) — ประมวลผลซ้ำได้ปลอดภัยเพราะ processTask ล็อกงาน
+        try {
+          const delaySec = Math.max(1, Math.min(86400, Math.round(nextOpenMs / 1000)));
+          await env.TASK_EVENTS?.send({ type: "task.deferred", id: task.id }, { delaySeconds: delaySec });
+        } catch { /* ไม่มีคิว = ใช้ DO alarm อย่างเดียว */ }
         if (userWaiting && task.interaction_token) {
           await editOriginal(env, task.interaction_token, `⏸️ ${humanText}`).catch(() => {});
         }
