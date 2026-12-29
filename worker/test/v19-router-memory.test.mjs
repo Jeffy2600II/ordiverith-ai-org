@@ -50,6 +50,10 @@ const loopSrc = readFileSync(new URL("../src/conversation/loop.js", import.meta.
 ok("queue: wrangler มี producer/consumer ของ task-events", wranglerSrc.includes('binding = "TASK_EVENTS"') && wranglerSrc.includes('queue = "task-events"'));
 ok("queue: งานเลื่อนถูกส่งเข้าคิวด้วย delay", loopSrc.includes("TASK_EVENTS?.send") && loopSrc.includes("delaySeconds"));
 ok("queue: worker มี consumer handler", idxSrc.includes("async queue(batch, env, ctx)") && idxSrc.includes('b?.type === "task.deferred"'));
+const quotaSrc = readFileSync(new URL("../src/ops/quota.js", import.meta.url), "utf8");
+ok("quota: แยกงบ user/auto ได้ (v19.1)", quotaSrc.includes('kind === "user" ? "user" : "auto"') && quotaSrc.includes("r.auto != null"));
+ok("mesh: ส่ง kind ไปบันทึกโควตา", meshSrc.includes("QUOTA_KIND"));
+ok("planner: มีด่าน grounding กันแผน hallucinate", plannerSrc.includes("isGrounded") && plannerSrc.includes("plan_ungrounded"));
 
 // ═══ สรุป ═══
 console.log(`\n═══ v19 router+memory: ผ่าน ${PASS.length} · พัง ${FAIL.length} ═══`);

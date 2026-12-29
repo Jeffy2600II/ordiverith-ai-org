@@ -3,6 +3,7 @@ import { getConfig, setConfig, sb, audit } from "../data/store.js";
 import { recordQuota, providerOf, canSpend } from "../ops/quota.js"; // v18 Quota Governor
 import { zaiToolLayer, openRouterToolLayer, mistralToolLayer, geminiToolLayer } from "../tools/providers-extra.js"; // v16/v19: ชั้นสำรอง Z.ai/OpenRouter/Mistral/Gemini
 let LIVE_CFG = {};
+let QUOTA_KIND = "auto"; // v19.1: ชนิดงานของ call ปัจจุบัน (user/auto) สำหรับแยกงบโควตา
 
 const TIMEOUT_MS = 15e3; // ต่อการเรียกครั้งเดียว
 const OVERALL_DEADLINE_MS = 20e3; // ต่อการหาคำตอบทั้งรอบ (รวมทุก provider)
@@ -157,6 +158,7 @@ async function sha256Hex(text) {
 }
 
 async function chatModel(env, { system, messages, model = {}, temperature = 0.45, maxTokens = 1100, kind = "user" }) {
+  QUOTA_KIND = kind;
   // v19 semantic-lite cache: คำถามซ้ำ (แผน/สรุป/รายงาน) ไม่เรียกโมเดลซ้ำ — เก็บใน KV 1 ชม.
   //   ใช้ exact hash ของ system+messages+พารามิเตอร์ (ปลอดภัยกว่า semantic เพราะไม่เสี่ยงคำตอบผิดบริบท)
   let cacheKey = null;
@@ -301,7 +303,7 @@ async function recordUsage(env, modelName, tokens, isErr, cached = 0, why = "") 
       await audit(env, "system", `model:${modelName}`, { tokens: tokens || 0, cached: cached || 0 }, !isErr, isErr ? `error ${why || "?"} tokens=${tokens || 0}` : `tokens=${tokens || 0}${cached ? ` cached=${cached}` : ""}${why ? ` ${why}` : ""}`);
     } catch (e) { /* บันทึกไม่ได้ไม่ให้กระทบงานหลัก */ }
     // v18: บันทึกลงบัญชีโควตารายวันด้วย (ตัวเดียวกับที่ใช้ตรวจงบก่อนเรียก)
-    try { await recordQuota(env, providerOf(modelName), { tokens: tokens || 0, ok: !isErr }); } catch { /* ไม่กระทบงานหลัก */ }
+    try { await recordQuota(env, providerOf(modelName), { tokens: tokens || 0, ok: !isErr, kind: QUOTA_KIND }); } catch { /* ไม่กระทบงานหลัก */ }
   }
 
 
@@ -824,6 +826,7 @@ async function workersAIToolCall(env, { system, messages, tools, modelName, maxT
 }
 
 async function toolChat(env, { system, messages, tools, maxTokens = 2000, kind = "auto" }) {
+  QUOTA_KIND = kind; // v19.1: บันทึกงบแยก user/auto
   LIVE_CFG = await loadCooldowns(env);
   const attempts = [];
 

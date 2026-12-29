@@ -104,6 +104,20 @@ async function writePlans(env, date, plans) {
   return next;
 }
 
+// ── v19.1: ด่าน "grounding" ของแผน — ห้าม AI สร้างโครงการ/KPI ที่ไม่มีอยู่จริง ──
+//   เหตุผล: แผน shadow วันแรกมีงานตั้ง KPI/โมเดลภาพ/แคมเปญที่ไม่เกี่ยวกับระบบเลย (hallucination)
+//   กติกา: เป้าหมายต้องอ้างถึง (1) ชื่อ/หัวข้อโครงการที่มีในสถานะจริง หรือ (2) หัวข้อระบบที่อนุญาต
+const SYSTEM_TOPICS = ["สุขภาพ", "ระบบ", "โครงการ", "งานค้าง", "ความจำ", "บทเรียน", "สรุป", "audit", "error", "โควตา", "สมาชิก", "ช่อง", "เซิร์ฟเวอร์", "ดูแล", "ตรวจ"];
+function isGrounded(session, snapshotText) {
+  const g = String(session?.goal ?? "").toLowerCase();
+  const snap = String(snapshotText ?? "").toLowerCase();
+  // (1) ชื่อโครงการจาก snapshot ปรากฏใน goal
+  const titles = String(snapshotText ?? "").split("\n").map((l) => l.replace(/^#\d+\s*\[[^\]]*\]\[[^\]]*\]\s*/, "").trim()).filter((t) => t.length >= 4);
+  if (titles.some((t) => t && g.includes(t.toLowerCase()))) return true;
+  // (2) หัวข้อระบบที่อนุญาต
+  return SYSTEM_TOPICS.some((k) => g.includes(k.toLowerCase()));
+}
+
 // ── สร้างแผนวันนี้ (1 ครั้ง/วัน) ──
 async function ensureDailyPlan(env, now = new Date()) {
   const cfg = await getConfig(env).catch(() => ({}));
@@ -121,6 +135,7 @@ async function ensureDailyPlan(env, now = new Date()) {
     const prompt = [
       "สร้างแผนงานวันนี้ให้ทีม AI ของบริษัท (2-4 ช่วง ห่างกันอย่างน้อย 60 นาที ไม่รวมช่วง 23:00-08:00 น.)",
       "แต่ละช่วงต้องมี: role (ceo/coo/cto/cmo/chro), goal (เป้าหมายที่ทำได้จริง), done_condition (เงื่อนไขความสำเร็จที่ตรวจสอบได้), slot (เวลาไทย HH:MM), max_calls (จำนวนครั้งเรียกโมเดลสูงสุด 2-12)",
+      "ข้อห้าม: ห้ามสร้างโครงการใหม่ ห้ามตั้ง KPI/ตัวเลข/งบประมาณที่ไม่มีในข้อมูล และห้ามพูดถึงผลิตภัณฑ์ที่ไม่มีในระบบ — ทุกเป้าหมายต้องอ้างถึงโครงการที่มีอยู่จริงหรืองานดูแลระบบเท่านั้น",
       'ตอบเฉพาะ JSON รูป {"sessions":[...]} ห้ามมีข้อความอื่น',
       `สถานะโครงการล่าสุด:\n${snapshot}`,
     ].join("\n");
@@ -131,6 +146,14 @@ async function ensureDailyPlan(env, now = new Date()) {
       kind: "auto", // v19: งานวางแผนเป็นงานอัตโนมัติ — ใช้ชั้นฟรีที่มีความจุมากก่อน Groq
     });
     sessions = normalizePlan(r?.text ?? r);
+    // v19.1: กรองงานที่ไม่ตรงกับความจริงของระบบ (กัน hallucination) — ถ้าเหลือ < 2 งาน ใช้แผนสำรอง
+    const before = sessions.length;
+    sessions = sessions.filter((s) => isGrounded(s, snapshot));
+    if (sessions.length < 2) {
+      await audit(env, "system", "v19:plan_ungrounded", { before, after: sessions.length }, true,
+        "แผนจาก AI ไม่ผูกกับโครงการจริง — ใช้แผนสำรอง").catch(() => {});
+      sessions = [];
+    }
   } catch (e) {
     source = "fallback";
   }

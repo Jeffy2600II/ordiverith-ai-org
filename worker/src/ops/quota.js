@@ -78,17 +78,18 @@ async function canSpend(env, provider) {
   return { ok: used < cap, used, cap };
 }
 
-// งบงานอัตโนมัติ (นับรวมทุก provider — ผู้ใช้มีลำดับสูงกว่าเสมอ)
+// งบงานอัตโนมัติ (นับเฉพาะ request ที่มาจากงานอัตโนมัติ — ผู้ใช้มีลำดับสูงกว่าเสมอ)
+//   v19.1: แยก kind แล้ว (fallback: ถ้าไม่มีฟิลด์ auto ให้นับรวมเหมือนเดิม)
 async function autoBudgetLeft(env) {
   const cfg = await getConfig(env).catch(() => ({}));
   const rows = await todayRows(env);
-  const used = rows.reduce((a, r) => a + Number(r.requests || 0), 0);
+  const used = rows.reduce((a, r) => a + (r.auto != null ? Number(r.auto || 0) : Number(r.requests || 0)), 0);
   const cap = autoBudgetFor(cfg);
   return { ok: used < cap, used, cap };
 }
 
 // บันทึก 1 request ลงบัญชี
-async function recordQuota(env, provider, { tokens = 0, neurons = 0, ok = true } = {}) {
+async function recordQuota(env, provider, { tokens = 0, neurons = 0, ok = true, kind = "auto" } = {}) {
   if (!provider) return;
   const date = new Date().toISOString().slice(0, 10);
   if (await ledgerTable(env)) {
@@ -107,6 +108,7 @@ async function recordQuota(env, provider, { tokens = 0, neurons = 0, ok = true }
     const led = ledgerFromConfig(cfg, date);
     const p = led[provider] || ZERO();
     p.requests += 1;
+    p[kind === "user" ? "user" : "auto"] = Number(p[kind === "user" ? "user" : "auto"] || 0) + 1;
     p.tokens += Number(tokens) || 0;
     p.neurons += Number(neurons) || 0;
     p.failures += ok ? 0 : 1;
