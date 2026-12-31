@@ -72,6 +72,11 @@ ok("queue: ส่งกลับคิวเองเมื่อยังไม
 ok("queue: ไม่ retry ซ้ำกรณีรอโควตา/รอเพื่อนร่วมทีม", /!r\.queued_for_reset && !r\.waiting/.test(idx));
 ok("history: เติม marker หน้า history เดิม (ไม่ทับทิ้ง)", /\[\{ role: "system", content: `status_message_id=\$\{statusMsgId\}` \}, \.\.\.prevHist\]/.test(idx));
 
+// ═══ 7) กันโพสต์ซ้ำในช่องที่ผู้ใช้รออยู่ (เคสจริง: "สวัสดี" สองรอบ) ═══
+const toolsSrc = readFileSync(new URL("../src/tools/tools.js", import.meta.url), "utf8");
+ok("send_message: ข้ามเมื่อช่องเป้าหมาย = ช่องที่ผู้ใช้รอคำตอบ", /reply_channel_id && String\(row\.reply_channel_id\) === String\(ch\.id\)/.test(toolsSrc));
+ok("prompt: มีกฎห้ามส่งซ้ำในช่องเดียวกัน", /กันโพสต์ซ้ำ/.test(readFileSync(new URL("../src/conversation/loop.js", import.meta.url), "utf8")));
+
 console.log(`\n═══ v19.4 permissions+context tests: ผ่าน ${PASS.length} · พัง ${FAIL.length} ═══`);
 if (FAIL.length) { console.log("พัง:\n" + FAIL.map((x) => "  ✗ " + x).join("\n")); process.exit(1); }
 console.log("✓ ผ่านทั้งหมด");

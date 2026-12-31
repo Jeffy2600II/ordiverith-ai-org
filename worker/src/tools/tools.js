@@ -413,6 +413,15 @@ const TOOLS = {
     args: { channel: "id หรือชื่อช่อง", content: "ข้อความ" },
     async run(env, a, ctx) {
       const ch = await resolveChannelFull(env, needArg(a, "channel"));
+      // v19.4: กันโพสต์ซ้ำสองรอบ — ถ้างานนี้ผู้ใช้กำลังรอคำตอบอยู่ในช่องเดียวกัน
+      //   ระบบส่ง "ข้อความสุดท้าย" ไปที่ช่องนั้นให้อยู่แล้ว (gateway/sendReply)
+      //   โมเดลที่เรียก discord_send_message เองจะทำให้ผู้ใช้เห็นข้อความซ้ำ (เคสจริง 30 ธ.ค. 04:26 "สวัสดี" สองรอบ)
+      if (ctx.taskId) {
+        const row = (await sb(env, "GET", `agent_tasks?id=eq.${Number(ctx.taskId)}&select=reply_channel_id,source&limit=1`).catch(() => []))?.[0];
+        if (row?.reply_channel_id && String(row.reply_channel_id) === String(ch.id) && ["owner", "member"].includes(String(row.source))) {
+          return `ข้ามการส่ง: งานนี้ระบบจะส่งคำตอบสุดท้ายไปที่ ${channelLabel(ch)} ให้อยู่แล้ว — เขียนคำตอบเป็นข้อความปกติแทน (ไม่ต้องเรียก discord_send_message เอง)`;
+        }
+      }
       await sendMessage(env, ch.id, needArg(a, "content"), `${ctx.role} agent`);
       return `ส่งแล้ว (${channelLabel(ch)})`;
     },
