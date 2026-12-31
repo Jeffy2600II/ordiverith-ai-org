@@ -657,7 +657,7 @@ const TOOLS = {
   },
   discord_api: {
     risk: "low", roles: ROLES,
-    desc: "เรียก Discord API โดยตรงแบบสากล — ทำได้ทุกอย่างที่บอททำได้: แก้สิทธิ์ช่อง (PATCH /channels/{id} + permission_overwrites), แก้ข้อความ (PATCH /channels/{id}/messages/{mid}), reaction (/reactions/emoji/@me), pin, thread, ปักหมุด, emoji ของเซิร์ฟเวอร์, webhook, กิจกรรม, ดึงข้อความเก่า, ปรับ role ฯลฯ · path ไม่ต้องมี /api/v10 นำหน้า · เขียน path แทน id ได้: {guild} {me}",
+    desc: "เรียก Discord API โดยตรงแบบสากล — ทำได้ทุกอย่างที่บอททำได้: แก้ข้อความ (PATCH /channels/{id}/messages/{mid}), reaction (/reactions/emoji/@me), pin, thread, ปักหมุด, emoji ของเซิร์ฟเวอร์, webhook, กิจกรรม, ดึงข้อความเก่า, ปรับ role ฯลฯ · path ไม่ต้องมี /api/v10 นำหน้า · เขียน path แทน id ได้: {guild} {me} · ⚠️ สำหรับตั้ง/คัดลอกสิทธิ์ช่อง ให้ใช้ discord_set_permissions แทน (รับชื่อ role/ชื่อสิทธิ์ได้เลย)",
     args: { method: "GET|POST|PATCH|PUT|DELETE", path: "เช่น /channels/{id}/messages?limit=5 หรือ /guilds/{guild}/members/@me", body: "JSON object (ถ้ามี)", reason: "เหตุผล (ถ้ามี)" },
     async run(env, a, ctx) {
       const method = String(needArg(a, "method") ?? "").toUpperCase();
@@ -1380,6 +1380,8 @@ const CORE_TOOLS = new Set([
   // v12: action ที่งาน v12 เรียกใช้บ่อย — โมเดลต้องเห็น schema จึงเรียกถูก
   //   (เคสจริง: งาน "ลบช่อง" โมเดลไม่รู้จัก discord_delete_channel → เดา /channels/{id} ผ่าน discord_api พัง)
   "discord_delete_channel", "discord_send_message", "discord_list_channels",
+  // v19.4: จัดการสิทธิ์ช่องต้องอยู่ใน core — เดิมโมเดลมองไม่เห็นจึงเดาผ่าน discord_api แล้วล้มทุกครั้ง
+  "discord_set_permissions",
   "note_write", "memory_search",
   "delegate", "my_delegations", "message_colleague", "ask_colleague",
   "propose_initiative", "initiative_list", "initiative_update",
