@@ -115,9 +115,17 @@ async function fetchChannelContext(auth, channelId, beforeId) {
     if (!r.ok) return [];
     const msgs = await r.json();
     // เรียงเก่า→ใหม่ กรองข้อความเปล่า ตัดยาว และแปลง <@id> เป็นชื่ออ่านได้
+    // v19.4: กรอง "ข้อความสถานะของบอทเอง" ออกจากบริบท (กำลังทำอยู่/ยังอยู่ในคิว/ยังไม่สำเร็จภายใน)
+    //   ไม่ให้กลายเป็น "คำสั่ง" ของงานถัดไป — ต้นเหตุที่บอทวนทำเรื่องเดิมซ้ำ
+    const noise = /^(🔎|⏳|🛠️|⚠️|⏸️?|📋|🟢|🛡️|⬜|📊|🔔|💤|🧠|🗂️|📅|🗣️|🗳️|📝|🔍)/;
     const ctx = [];
+    const seenText = new Set();
     for (const mm of msgs.slice().reverse()) {
       if (!mm.content || !mm.content.trim()) continue;
+      if (mm.author?.bot && (noise.test(mm.content.trim()) || /กำลังตรวจข้อมูลจริงก่อนตอบ|กำลังทำอยู่|ยังอยู่ในคิวดำเนินการ|ยังไม่สำเร็จภายใน|รายการรออนุมัติ|สรุปคำถาม\/กิจกรรมล่าสุด|สถานะระบบ ORDIVERITH/.test(mm.content))) continue;
+      const key = (mm.author?.bot ? "b" : "u") + ":" + mm.content.trim();
+      if (seenText.has(key)) continue;
+      seenText.add(key);
       const author = mm.author?.bot
         ? (mm.author.username || "บอท")
         : (mm.author?.global_name || mm.author?.username || "สมาชิก");

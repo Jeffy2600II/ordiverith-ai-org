@@ -16,6 +16,7 @@ const TOOL_TH = {
   discord_timeout_member: "พักสมาชิกชั่วคราว",
   discord_create_channel: "สร้างช่อง",
   discord_edit_channel: "แก้ไขช่อง",
+  discord_set_permissions: "ตั้งสิทธิ์ช่อง",
   discord_create_role: "สร้าง role",
   discord_assign_role: "มอบ role ให้สมาชิก",
   discord_create_event: "สร้างกิจกรรม",
@@ -35,7 +36,7 @@ const ARG_TH = {
   name: "ชื่อ", minutes: "จำนวนนาที", method: "วิธี", path: "เส้นทาง", content: "เนื้อหา",
   goal: "งาน", question: "คำถาม", message: "ข้อความ", description: "รายละเอียด",
   start_time: "เวลาเริ่ม", end_time: "เวลาจบ", location: "สถานที่", body: "เนื้อหา", type: "ประเภท",
-  title: "หัวข้อ", request: "คำขอ",
+  title: "หัวข้อ", request: "คำขอ", copy_from: "คัดลอกจากช่อง", overwrites: "รายการสิทธิ์", mode: "โหมด",
 };
 
 // อธิบายการกระทำแบบคนอ่าน: "ลบช่อง — ช่อง: referral-challenge · เหตุผล: สมาชิกขอให้ลบ"
@@ -282,6 +283,19 @@ function guardOut(text, { maxLen = MAX_LEN } = {}) {
   if (out.length > maxLen) {
     out = out.slice(0, maxLen - 1) + "\u2026";
     notes.push("trim");
+  }
+
+  // 8) v19.4: ผลลัพธ์เสื่อน (degenerate) — โมเดลพิมพ์จุดไข่ปลา/ช่องว่างเป็นพัน ๆ ตัวแทนคำตอบ
+  //   เคสจริง 30 ธ.ค. 04:26 งาน #403: ข้อความ "สวั่ง... ... ..." ยาว 1,500+ ตัวอักษร ไม่มีเนื้อหาเลย
+  //   วิธีจับ: ตัด whitespace + จุด/ขีด/เครื่องหมายละ แล้วดูว่าเหลือตัวอักษรจริงกี่ % — ต่ำกว่า 35% = เสื่อน
+  //   (ต้องยาวพอคือ >120 ตัวอักษร จึงไม่แตะข้อความสั้นปกติ เช่น "..." ที่ตั้งใจพิมพ์)
+  {
+    const stripped = out.replace(/[\s.。…·•・\-—–~〜,,،؛]+/g, "");
+    const ratio = out.length ? stripped.length / out.length : 1;
+    if (out.length > 120 && ratio < 0.35) {
+      out = "⚠️ ระบบสร้างคำตอบผิดพลาด (ผลลัพธ์เสื่อนจากโมเดล) — ลองถามใหม่อีกครั้ง หรือพิมพ์ /status เพื่อดูสถานะโมเดลครับ";
+      notes.push("degenerate-replaced");
+    }
   }
 
   return { text: out, changed: notes.length > 0, notes };

@@ -103,10 +103,14 @@ async function handleInternal(request, env, ctx, url) {
 
     // v6: บริบทบทสนทนา = ข้อความจริงล่าสุดในช่อง (gateway ดึงจาก Discord มาให้)
     //   แทนการเก็บ/ดึงประวัติจากฐานข้อมูล — Discord เก็บอยู่แล้ว เราไม่เก็บซ้ำ
+    // v19.4 (แก้ "บอทจับข้อความตอบกลับของตัวเอง"): ข้อความสถานะ/แจ้งเตือนของบอทเอง
+    //   ("กำลังทำอยู่", "ยังอยู่ในคิว", "ยังไม่สำเร็จภายใน 60 นาที", ไดเจสต์รออนุมัติ/สรุป, /status)
+    //   ห้ามเข้าบริบทของงานถัดไป — เคสจริง 30 ธ.ค. งาน #407: โมเดลเห็นข้อความล้มเหลวของตัวเอง
+    //   ใน history แล้วตอบซ้ำ/วนไปเรื่องเดิม แทนที่จะทำงานใหม่ที่ผู้ใช้สั่ง
+    const { filterChannelContext } = await import("./data/context-filter.ts");
     const ctxMsgs = Array.isArray(body.channel_context)
-      ? body.channel_context
-          .filter((m) => m && String(m.t ?? "").trim())
-          .slice(-12)
+      ? filterChannelContext(body.channel_context)
+          .slice(-10)
           .map((m) => ({
             role: m.b ? "assistant" : "user",
             content: `${m.b ? `[ข้อความก่อนหน้าของทีม AI${m.u ? ` (${String(m.u).slice(0, 32)})` : ""}]` : `[ข้อความก่อนหน้าจาก ${String(m.u ?? "ผู้ใช้").slice(0, 32)}]`} ${String(m.t).slice(0, 400)}`,
@@ -170,7 +174,10 @@ async function handleInternal(request, env, ctx, url) {
     // v17 2A: งานยังไม่จบ (pending) + สถานะโพสต์ไปแล้ว → จด id ไว้ในงาน รอบ cron ที่มาเก็บงานต่อ
     //   จะ edit ข้อความสถานะเป็นคำตอบแทนการโพสต์ซ้อน (อ่านค่าผ่าน history[0] — ไม่ต้องเพิ่มคอลัมน์)
     if (!result.done && statusMsgId) {
-      await sb(env, "PATCH", `agent_tasks?id=eq.${taskId}`, { history: [{ role: "system", content: `status_message_id=${statusMsgId}` }] }, "return=minimal").catch(() => {});
+      // v19.4 แก้บั๊กทับ history: เดิม PATCH history = [system marker] ก้อนเดียว ทำให้บทสนทนาเดิมหายทั้งก้อน
+      //   (โมเดลรอบถัดไปเห็นแค่ "status_message_id=..." ไม่เห็นคำถาม/บริบท) — ต้องเติมหน้า history เดิม
+      const prevHist = Array.isArray(created?.[0]?.history) ? created[0].history : [];
+      await sb(env, "PATCH", `agent_tasks?id=eq.${taskId}`, { history: [{ role: "system", content: `status_message_id=${statusMsgId}` }, ...prevHist] }, "return=minimal").catch(() => {});
     }
     // v16 (P0-1): ปิดช่องโหว่เส้นทางข้อมูล — เคสจริง 27 ธ.ค. 07:46 งาน #359 JSON หลุดถึงผู้ใช้
     //   เพราะเส้นทางนี้ตอบ gateway ด้วย text ดิบ ไม่ผ่านด่านตรวจขาออก แล้ว gateway โพสต์ลง Discord ตรง ๆ
@@ -794,8 +801,7 @@ export default {
       try {
         const b = JSON.parse(m.body);
         if ((b?.type === "task.deferred" || b?.type === "task.run") && b.id) {
-          const { processTask } = await import("./conversation/loop.js");
-          await processTask(env, Number(b.id), { budgetMs: 9e4 });
+          const r = await processTask(env, Number(b.id), { budgetMs: 9e4 });
           // งานแผน: อัปเดตสถานะ session ให้เสร็จ/ล้มเหลวหลังประมวลผลจบ
           if (b?.plan?.date && b?.plan?.slotTime) {
             try {
@@ -803,6 +809,18 @@ export default {
               const row = (await sb(env, "GET", `agent_tasks?id=eq.${Number(b.id)}&select=status&limit=1`).catch(() => []))?.[0];
               await setPlanStatusBySlot(env, b.plan.date, b.plan.slotTime, row?.status === "done" ? "done" : "failed", "");
             } catch { /* อัปเดตแผนไม่ได้ = ไม่กระทบงานหลัก */ }
+          }
+          // v19.4 แก้ "งานค้าง 60 นาที": เดิมถ้างบ 90 วิหมดกลางทาง (โมเดลช้า/tool-loop ยาว)
+          //   ข้อความในคิวถูก ack แล้วไม่มีใครจัดคิวใหม่อีก ต้องรอ cron รายชั่วโมงถัดไป — ถ้ารอบนั้น
+          //   ไม่ได้ดึงงาน (หรืองานถูกล็อก) ก็ค้างจนถูกปิดที่ 60 นาที (เคสจริง #406/#407)
+          //   แก้: ถ้ายังไม่เสร็จจริง → ส่งกลับคิวเองแบบถอยหลัง 1→3→10 นาที (สูงสุด 3 ครั้ง)
+          //   ไม่ซ้ำกรณีที่มีตัวจัดคิวของตัวเองอยู่แล้ว: queued_for_reset (รอโควตารีเซ็ต) และ waiting (รอเพื่อนร่วมทีม)
+          if (r && !r.done && !r.queued_for_reset && !r.waiting) {
+            const tries = Number(b.tries ?? 0);
+            if (tries < 3) {
+              const delaySec = [60, 180, 600][tries] ?? 600;
+              await env.TASK_EVENTS?.send({ type: "task.run", id: b.id, tries: tries + 1 }, { delaySeconds: delaySec }).catch(() => {});
+            }
           }
         }
       } catch (e) {

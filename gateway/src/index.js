@@ -84,16 +84,24 @@ async function onDispatch(t, d) {
   if (t === "MESSAGE_CREATE" && d.content && !d.author?.bot) await onMessage(d);
 }
 
+// ข้อความสถานะของบอทเองที่ไม่ควรกลายเป็น "บริบทคำสั่ง" ของงานถัดไป (กันบอทจับข้อความตอบกลับของตัวเอง)
+const BOT_NOISE_RE = /^(🔎|⏳|🛠️|⚠️|⏸️?|📋|🟢|🛡️|⬜|📊|🔔|💤|🧠|🗂️|📅|🗣️|🗳️|📝|🔍)/;
+const isBotNoise = (m) =>
+  m.b && (BOT_NOISE_RE.test(String(m.t ?? "").trim()) ||
+    /กำลังตรวจข้อมูลจริงก่อนตอบ|กำลังทำอยู่|ยังอยู่ในคิวดำเนินการ|ยังไม่สำเร็จภายใน|รายการรออนุมัติ|สรุปคำถาม\/กิจกรรมล่าสุด|สถานะระบบ ORDIVERITH/.test(String(m.t ?? "")));
+
 // ดึงบริบทบทสนทนาจริงจากช่อง (ข้อความล่าสุดก่อนข้อความนี้) — Discord เก็บอยู่แล้ว
 //   เอามาให้ Worker ใช้ต่อบทสนทนา แทนการเก็บประวัติซ้ำในฐานข้อมูล
 async function channelContext(channelId, beforeId) {
   try {
     const msgs = await rest.request("GET", `/channels/${channelId}/messages?limit=12&before=${beforeId}`);
     if (!Array.isArray(msgs)) return [];
+    const seenText = new Set();
     return msgs
       .reverse() // เรียงเวลาเก่า → ใหม่
       .map((m) => ({ u: String(m.author?.username ?? "?").slice(0, 32), b: !!m.author?.bot, t: String(m.content ?? "").slice(0, 500) }))
-      .filter((m) => m.t.trim());
+      .filter((m) => m.t.trim() && !isBotNoise(m))
+      .filter((m) => { const k = `${m.b ? "b" : "u"}:${m.t.trim()}`; if (seenText.has(k)) return false; seenText.add(k); return true; });
   } catch (e) {
     log.warn("[ctx]", e.message);
     return [];
@@ -102,6 +110,7 @@ async function channelContext(channelId, beforeId) {
 
 async function onMessage(msg) {
   const me = gw.userId;
+  if (msg.author?.id === me) return; // v19.4: ข้อความของบอทเองไม่ใช่คำสั่ง — กัน loop จับข้อความตอบกลับของตัวเอง
   const direct = msg.mention_everyone || msg.mentions?.some?.((m) => m.id === me) || new RegExp(`<@!?${me}>`).test(msg.content);
   const ref = msg.referenced_message;
   const isReplyToBot = !!ref && ref.author?.id === me; // ตอบกลับข้อความของบอท = คุยต่อโดยไม่ต้อง mention

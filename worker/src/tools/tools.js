@@ -239,6 +239,96 @@ async function replaceChannelNames(env, raw) {
 
 const CHAN_TYPES = { text: 0, voice: 2, category: 4, announcement: 5, forum: 15 };
 
+// ───────── v19.4: สิทธิ์ช่อง (permission overwrites) ─────────
+// บทเรียนจากงานจริง #406/#407 (30 ธ.ค.): owner สั่ง "จัดการสิทธิ์ช่อง staff ให้เหมือน ai-staff" สองครั้ง
+//   แล้วไม่สำเร็จทั้งสองครั้ง — เพราะ (1) ไม่มีเครื่องมือจัดการสิทธิ์เลย (2) AI เรียก discord_api เองตาม
+//   คำอธิบาย "PATCH /channels/{id} + permission_overwrites" แต่ {id} ไม่ถูกแทน และ allow/deny
+//   ต้องเป็น bitfield ไม่ใช่ชื่อสิทธิ์ → Discord ตอบ 400/404 ทุกครั้ง
+//   แก้: (ก) เครื่องมือเฉพาะ discord_set_permissions ที่รับ "ชื่อ role/ชื่อสิทธิ์" แล้วแปลงเอง
+//        (ข) discord_api แปลง permission_overwrites ให้เองเมื่อโมเดลใช้ประตูสากล
+// Discord ใช้ bitfield สูงสุด 2^41 (เกิน Number ปลอดภัย) → ใช้ BigInt แล้วส่งเป็น string
+const PERM_BITS = {
+  CREATE_INSTANT_INVITE: 1n << 0n, KICK_MEMBERS: 1n << 1n, BAN_MEMBERS: 1n << 2n,
+  ADMINISTRATOR: 1n << 3n, MANAGE_CHANNELS: 1n << 4n, MANAGE_GUILD: 1n << 5n,
+  ADD_REACTIONS: 1n << 6n, VIEW_AUDIT_LOG: 1n << 7n, PRIORITY_SPEAKER: 1n << 8n,
+  STREAM: 1n << 9n, VIEW_CHANNEL: 1n << 10n, SEND_MESSAGES: 1n << 11n,
+  SEND_TTS_MESSAGES: 1n << 12n, MANAGE_MESSAGES: 1n << 13n, EMBED_LINKS: 1n << 14n,
+  ATTACH_FILES: 1n << 15n, READ_MESSAGE_HISTORY: 1n << 16n, MENTION_EVERYONE: 1n << 17n,
+  USE_EXTERNAL_EMOJIS: 1n << 18n, VIEW_GUILD_INSIGHTS: 1n << 19n, CONNECT: 1n << 20n,
+  SPEAK: 1n << 21n, MUTE_MEMBERS: 1n << 22n, DEAFEN_MEMBERS: 1n << 23n,
+  MOVE_MEMBERS: 1n << 24n, USE_VAD: 1n << 25n, CHANGE_NICKNAME: 1n << 26n,
+  MANAGE_NICKNAMES: 1n << 27n, MANAGE_ROLES: 1n << 28n, MANAGE_WEBHOOKS: 1n << 29n,
+  MANAGE_GUILD_EXPRESSIONS: 1n << 30n, USE_APPLICATION_COMMANDS: 1n << 31n,
+  REQUEST_TO_SPEAK: 1n << 32n, MANAGE_EVENTS: 1n << 33n, MANAGE_THREADS: 1n << 34n,
+  CREATE_PUBLIC_THREADS: 1n << 35n, CREATE_PRIVATE_THREADS: 1n << 36n,
+  USE_EXTERNAL_STICKERS: 1n << 37n, SEND_MESSAGES_IN_THREADS: 1n << 38n,
+  USE_EMBEDDED_ACTIVITIES: 1n << 39n, MODERATE_MEMBERS: 1n << 40n,
+};
+// รับได้ทั้ง: ตัวเลข/สตริงตัวเลข, ชื่อสิทธิ์ตัวเดียว, อาร์เรย์ชื่อ, "all"
+function permBits(value) {
+  if (value === undefined || value === null || value === "") return 0n;
+  if (typeof value === "bigint") return value;
+  if (typeof value === "number") return BigInt(Math.trunc(value));
+  const raw = String(value).trim();
+  if (/^\d+$/.test(raw)) return BigInt(raw);
+  const list = Array.isArray(value) ? value : raw.split(/[,|]+/);
+  let bits = 0n;
+  for (let item of list) {
+    item = String(item ?? "").trim().toUpperCase().replace(/[ -]+/g, "_");
+    if (!item) continue;
+    if (item === "ALL") { bits |= (1n << 41n) - 1n; continue; }
+    if (item === "NONE") continue;
+    const b = PERM_BITS[item];
+    if (b === undefined) throw new Error(`ไม่รู้จักชื่อสิทธิ์ "${item}" — ใช้ชื่อของ Discord เช่น VIEW_CHANNEL, SEND_MESSAGES, MANAGE_MESSAGES`);
+    bits |= b;
+  }
+  return bits;
+}
+
+// แปลงรายการ overwrite ที่โมเดลเขียน (มีได้ทั้งชื่อ role/ชื่อสมาชิก/ชื่อสิทธิ์) → รูปที่ Discord รับ
+async function normalizeOverwrites(env, input) {
+  let arr = input;
+  if (typeof arr === "string") {
+    try { arr = JSON.parse(arr); } catch { throw new Error("overwrites ต้องเป็น JSON array เช่น [{\"role\":\"Core Team\",\"allow\":[\"VIEW_CHANNEL\"]}]"); }
+  }
+  if (!Array.isArray(arr)) throw new Error("overwrites ต้องเป็น array");
+  const gid = await guildId(env);
+  const roles = (await dc(env, "GET", `/guilds/${gid}/roles`).catch(() => [])) ?? [];
+  const findRole = (name) => {
+    const want = normChan(name);
+    if (!want) return null;
+    const hits = roles.filter((r) => normChan(r.name) === want);
+    if (hits.length > 1) throw new Error(`ชื่อ role "${name}" ซ้ำ ${hits.length} ตัว — ระบุ role_id แทน`);
+    return hits[0] ?? null;
+  };
+  const out = [];
+  for (const raw of arr) {
+    if (!raw || typeof raw !== "object") continue;
+    let type = raw.type;
+    if (type === "role") type = 0;
+    else if (type === "member" || type === "user") type = 1;
+    type = Number(type) === 1 ? 1 : 0;
+    let id = raw.id ?? raw.role_id ?? raw.user_id ?? raw.member;
+    if (raw.role && !raw.id) {
+      const hit = findRole(raw.role);
+      if (!hit) throw new Error(`ไม่พบ role "${raw.role}" — ใช้ discord_api GET /guilds/{guild}/roles ดูรายชื่อ role`);
+      id = hit.id;
+      type = 0;
+    }
+    if (id === undefined || id === null || id === "") throw new Error("แต่ละ overwrite ต้องระบุว่าเป็นของใคร (id / role / user_id)");
+    let idStr = String(id).trim();
+    if (/^(everyone|@everyone|guild)$/i.test(idStr)) idStr = gid;
+    else if (!/^\d{5,25}$/.test(idStr)) {
+      const hit = findRole(idStr);
+      if (hit) { idStr = hit.id; type = 0; }
+      else if (type === 1) { idStr = (await resolveUserFull(env, idStr)).id; }
+      else throw new Error(`ไม่พบ role "${idStr}" — ถ้าต้องการตั้งสิทธิ์ให้สมาชิก ให้ใส่ "type": 1 และ user_id เป็นตัวเลข`);
+    }
+    out.push({ id: idStr, type, allow: permBits(raw.allow ?? "0").toString(), deny: permBits(raw.deny ?? "0").toString() });
+  }
+  return out;
+}
+
 const TOOLS = {
   // ───── Discord: อ่าน ─────
   discord_overview: {
@@ -358,6 +448,66 @@ const TOOLS = {
       for (const k of ["name", "topic", "parent_id"]) if (a[k]) body[k] = a[k];
       await dc(env, "PATCH", `/channels/${ch.id}`, body, `${ctx.role} agent: แก้ช่อง`);
       return `แก้ไขแล้ว (${channelLabel(ch)})`;
+    },
+  },
+  // v19.4: เครื่องมือจัดการสิทธิ์ช่อง — รับ "ชื่อ role/ชื่อสิทธิ์" แล้วแปลงเป็น bitfield เอง
+  //   เคสจริง #406/#407: "จัดการสิทธิ์ให้เหมือนช่อง ai-staff" ล้มทั้งสองครั้งเพราะไม่มีเครื่องมือนี้
+  discord_set_permissions: {
+    risk: "low", roles: ["ceo", "coo", "cto", "chro"],
+    desc: "จัดการสิทธิ์การเข้าถึงช่อง (permission overwrites) — ใช้ทันทีเมื่อผู้ใช้ขอ 'จัดการ/ตั้ง/คัดลอก/แก้สิทธิ์ช่อง' หรือ 'ให้เหมือนช่อง X' · วิธีใช้: (1) copy_from=ช่องต้นแบบ → คัดลอกสิทธิ์ทั้งชุดมาทับ (2) overwrites=[{\"role\":\"Core Team\",\"allow\":[\"VIEW_CHANNEL\",\"SEND_MESSAGES\"],\"deny\":[\"MANAGE_MESSAGES\"]}] หรือ {\"id\":\"@everyone\",\"deny\":[\"VIEW_CHANNEL\"]} → ตั้งเอง (ใช้ชื่อสิทธิ์ Discord ได้เลย ไม่ต้องคำนวณ bitfield) · อย่าใช้ discord_api ทำเรื่องสิทธิ์ช่อง",
+    args: {
+      channel: "ช่องเป้าหมาย (id หรือชื่อ)",
+      copy_from: "(ถ้ามี) ช่องต้นแบบ — คัดลอก permission_overwrites ทั้งชุดจากช่องนี้",
+      overwrites: "(ถ้ามี) JSON array ของสิทธิ์ที่จะตั้ง เช่น [{\"role\":\"Core Team\",\"allow\":[\"VIEW_CHANNEL\",\"SEND_MESSAGES\"]}]",
+      mode: "(ถ้ามี) replace=ทับทั้งชุด (ค่าเริ่มต้นเมื่อมี copy_from) | merge=รวมกับของเดิม",
+    },
+    async run(env, a, ctx) {
+      const ch = await resolveChannelFull(env, needArg(a, "channel"));
+      if ((await protectedSet(env)).has(ch.id)) throw new Error("ช่องนี้เป็นช่องที่ระบบป้องกันไว้ — แก้สิทธิ์ช่องระบบไม่ได้");
+      const mode = String(a.mode ?? (a.copy_from ? "replace" : "merge")).toLowerCase();
+      const current = (await dc(env, "GET", `/channels/${ch.id}`).catch(() => null))?.permission_overwrites ?? [];
+      const toOverwrite = (o) => ({ id: String(o.id), type: o.type === 1 ? 1 : 0, allow: String(o.allow ?? "0"), deny: String(o.deny ?? "0") });
+      let next = [];
+      if (a.copy_from) {
+        const src = await resolveChannelFull(env, a.copy_from);
+        next = ((await dc(env, "GET", `/channels/${src.id}`)).permission_overwrites ?? []).map(toOverwrite);
+      } else if (mode === "merge") {
+        next = current.map(toOverwrite);
+      }
+      if (a.overwrites) {
+        const extra = await normalizeOverwrites(env, a.overwrites);
+        for (const e of extra) {
+          const i = next.findIndex((o) => o.id === e.id && o.type === e.type);
+          if (i >= 0) next[i] = e; else next.push(e);
+        }
+      }
+      if (!next.length) throw new Error("ต้องระบุ copy_from หรือ overwrites อย่างน้อยหนึ่งอย่าง (ถ้าต้องการล้างสิทธิ์ทั้งหมดให้ระบุ mode=replace พร้อม overwrites=[{\"id\":\"@everyone\"}])");
+      // กันบอทล็อกตัวเองออกจากช่อง: บอทต้องเห็น+พิมพ์ได้เสมอ
+      const cfg = await getConfig(env);
+      const must = permBits(["VIEW_CHANNEL", "SEND_MESSAGES", "READ_MESSAGE_HISTORY", "EMBED_LINKS", "ATTACH_FILES"]);
+      if (cfg.bot_id) {
+        const i = next.findIndex((o) => o.type === 1 && o.id === String(cfg.bot_id));
+        if (i >= 0) {
+          next[i] = { ...next[i], allow: ((BigInt(next[i].allow) | must) & ~BigInt(next[i].deny)).toString(), deny: (BigInt(next[i].deny) & ~must).toString() };
+        } else {
+          const everyone = next.find((o) => o.type === 0 && o.id === String(cfg.guild_id));
+          if (everyone && (BigInt(everyone.deny) & (1n << 10n))) {
+            next.push({ id: String(cfg.bot_id), type: 1, allow: must.toString(), deny: "0" });
+          }
+        }
+      }
+      await dc(env, "PATCH", `/channels/${ch.id}`, { permission_overwrites: next }, `${ctx.role} agent: ตั้งสิทธิ์ช่อง`);
+      // สรุปเป็นภาษาคน (แปลง bitfield กลับเป็นชื่อสิทธิ์หลัก)
+      const roles = (await dc(env, "GET", `/guilds/${await guildId(env)}/roles`).catch(() => [])) ?? [];
+      const roleName = (id) => roles.find((r) => r.id === String(id))?.name ?? (String(id) === String(cfg.guild_id) ? "@everyone" : `id ${id}`);
+      const NAMES = ["VIEW_CHANNEL", "SEND_MESSAGES", "READ_MESSAGE_HISTORY", "MANAGE_MESSAGES", "MANAGE_CHANNELS", "CONNECT", "SPEAK", "MENTION_EVERYONE", "ADMINISTRATOR"];
+      const bitsToNames = (bits) => {
+        const b = BigInt(bits || "0");
+        const hit = NAMES.filter((n) => (b & PERM_BITS[n]) !== 0n);
+        return hit.length ? hit.join("+") : "—";
+      };
+      const lines = next.map((o) => `${o.type === 1 ? "สมาชิก" : "role"} ${o.type === 1 ? o.id : roleName(o.id)} → อนุญาต: ${bitsToNames(o.allow)} · ห้าม: ${bitsToNames(o.deny)}`);
+      return `ตั้งสิทธิ์ ${channelLabel(ch)} เรียบร้อย (${next.length} รายการ):\n${lines.join("\n")}`;
     },
   },
   discord_create_role: {
@@ -547,6 +697,18 @@ const TOOLS = {
         else {
           try { body = JSON.parse(String(a.body)); } catch { throw new Error("body ต้องเป็น JSON object เช่น {\"topic\":\"...\",\"rate_limit_per_user\":5}"); }
         }
+      }
+      // v19.4: ถ้าโมเดลใช้ประตูสากลตั้งสิทธิ์ช่องเอง ให้แปลงชื่อ role/ชื่อสิทธิ์เป็น bitfield ให้
+      //   (เคสจริง #406: allow:["VIEW_CHANNEL"] + id:"role_id" → Discord 400 ทั้งคำสั่ง)
+      if (body && Array.isArray(body.permission_overwrites)) {
+        body = { ...body, permission_overwrites: await normalizeOverwrites(env, body.permission_overwrites) };
+      } else if (body && (body.allow !== undefined || body.deny !== undefined)) {
+        body = { ...body, allow: permBits(body.allow ?? "0").toString(), deny: permBits(body.deny ?? "0").toString() };
+      }
+      // v19.4: placeholder ที่แทนไม่ได้ = บอกตรง ๆ ก่อนยิง Discord (เดิมได้ 400 "NUMBER_TYPE_COERCE" ที่อ่านไม่ออก)
+      const leftoverPh = raw.match(/\{[a-z_]+\}/i);
+      if (leftoverPh) {
+        throw new Error(`path ยังมี placeholder ${leftoverPh[0]} ที่แทนค่าไม่ได้ — ใส่ id ตัวเลขหรือชื่อช่อง/role แทน (ระบบแปลงชื่อให้เอง) หรือใช้เครื่องมือ discord_set_permissions สำหรับเรื่องสิทธิ์ช่อง`);
       }
       const out = await dc(env, method, raw, body, a.reason ? `${ctx.role} discord_api` : undefined);
       // ตอบเป็นข้อความอ่านง่าย: สำเร็จ = สั้นๆ, ผลลัพธ์ = JSON ตัดสั้น
@@ -1338,4 +1500,4 @@ async function execTool(env, role, name, args, { trusted = true, fromQueue = fal
   }
 }
 
-export { TOOLS, describeTools, execTool, postStaff, flushDigest, toolsFor, schemaToolsFor, resolveChannelFull, normalizeRole };
+export { TOOLS, describeTools, execTool, postStaff, flushDigest, toolsFor, schemaToolsFor, resolveChannelFull, normalizeRole, permBits };
