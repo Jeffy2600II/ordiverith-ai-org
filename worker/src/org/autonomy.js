@@ -132,6 +132,11 @@ async function tick(env, now = Date.now()) {
     }
   } catch { /* quota พัง = ประมวลผลตามเดิม */ }
 
+  // v19.4: เก็บกวาดงานอัตโนมัติที่เก่าเกิน 48 ชม. และไม่เคยเริ่ม (steps=0) — กันคิวค้างของเก่า
+  //   กินงบโควตาของวันนี้ (เคสจริง 31 ธ.ค.: งาน plan/hb จาก 29 ธ.ค. ค้าง 20 งาน ทำให้ /status แสดง "งานค้าง: 20"
+  //   ทั้งที่แผนของวันนั้นผ่านไปแล้ว ปิดแล้วงบวันนี้จะได้ไปที่แผนปัจจุบันแทน)
+  await sweepStaleAutoTasks(env).catch((err) => console.error("stale auto sweep failed:", err.message));
+
   // v10b: งานสนทนาคนจริงที่ค้างนานผิดปกติ — เตือน/ปิดให้ กันผู้ใช้เห็น "กำลังคิด" ตลอดไป
   //   (เคสจริงงาน #282: gate พังทำให้ค้าง open ผู้ใช้รอไม่รู้จบ — แม้จะแก้ gate แล้ว ก็ต้องมีสายตัดสำรอง)
   //   · ค้าง > 20 นาที และยังไม่เคยแจ้ง → โพสต์ที่ช่องผู้ใช้ว่า "ยังทำอยู่ ห้ามรอหน้าจอ"
@@ -166,6 +171,30 @@ async function tick(env, now = Date.now()) {
   }
 
   await nightlyJob(env, time).catch((err) => console.error("nightly failed:", err.message));
+}
+
+// ───────── v19.4: เก็บกวาดงานอัตโนมัติเก่า ─────────
+// หลักการ: งานอัตโนมัติ (แผน/รอบตรวจ/สรุป) มีอายุของมัน — แผนของ 2 วันก่อนไม่ควรมาแย่ง
+//   งบโควตาของวันนี้ และไม่ควรค้างในคิวให้ผู้ใช้เห็น "งานค้าง: 20" ตลอดไป
+//   เกณฑ์: เปิดอยู่ + steps=0 (ไม่เคยเริ่ม) + สร้างเกิน 48 ชม. → ปิดเป็น failed พร้อมเหตุผล
+//   (ไม่แตะงานผู้ใช้/delegate/ack/initiative — งานเหล่านั้นมีเจ้าของและเส้นทางติดตามของตัวเอง)
+const STALE_AUTO_SOURCES = ["plan", "hb", "daily", "weekly_plan"];
+async function sweepStaleAutoTasks(env) {
+  const cutoff = new Date(Date.now() - 48 * 3600e3).toISOString();
+  const rows = (await sb(env, "GET",
+    `agent_tasks?status=eq.open&source=in.(${STALE_AUTO_SOURCES.join(",")})&steps=eq.0` +
+    `&created_at=lt.${encodeURIComponent(cutoff)}&select=id,source,role,created_at&order=id.asc&limit=30`
+  ).catch(() => [])) ?? [];
+  if (!rows.length) return 0;
+  for (const t of rows) {
+    await sb(env, "PATCH", `agent_tasks?id=eq.${t.id}`, {
+      status: "failed",
+      result: `[ระบบ v19.4] ปิดงานอัตโนมัติเก่า (สร้าง ${String(t.created_at).slice(0, 16)}Z) — เกิน 48 ชม. และไม่เคยเริ่มทำงาน ปิดเพื่อไม่ให้คิวและงบโควตาค้างของเก่า`,
+      locked_until: null,
+    }, "return=minimal").catch(() => {});
+  }
+  await audit(env, "system", "v19:stale_auto_sweep", { closed: rows.length }, true, `ปิดงานอัตโนมัติเก่า ${rows.length} งาน (เกิน 48 ชม.)`).catch(() => {});
+  return rows.length;
 }
 
 // ───────── v10b: เก็บงานสนทนาคนจริงที่ค้างผิดปกติ ─────────
