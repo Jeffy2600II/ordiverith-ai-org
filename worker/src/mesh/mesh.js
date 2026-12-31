@@ -22,13 +22,17 @@ const COOLDOWN = new Map();
 //   = ทุก call ถัดไปยังเสียเวลาลอง Groq ก่อนเสมอ) ตามแบบ resilience4j: ติดกัน ≥ 3 ครั้งติด
 //   → พัก provider 60 วิ + ครึ่งหนึ่งทุกที่พักสำเร็จ (half-open ค่อยๆ ปลด)
 const FAIL_STREAK = new Map(); // name → จำนวนพังติดกัน
+// v19.4: โมเดลที่ "ไม่รองรับ tool-calling" (เช่น llama-3.3-70b ตอบ 5006 oneOf ทุกครั้ง)
+//   ต้องข้ามต่อไปใน isolate นี้ และห้ามนับเป็น fail-streak ของ provider — เดิมนับทำให้
+//   workers-ai ถูกพัก 60 วิทั้งยวด แม้ gpt-oss-120b (รองรับ tools) จะยังใช้ได้ (เคสจริง 31 ธ.ค. งาน #417)
+const WAI_TOOL_UNSUPPORTED = new Set();
 function recordProviderFail(name) {
   const n = (FAIL_STREAK.get(name) || 0) + 1;
   FAIL_STREAK.set(name, n);
   if (n >= 3) setCooldown(name, 60e3); // เปิดวงจร 60 วิ — ให้ gemini/workers-ai รับงานแทนก่อน
 }
 function _resetBreakerForTest() {
-  COOLDOWN.clear(); FAIL_STREAK.clear();
+  COOLDOWN.clear(); FAIL_STREAK.clear(); WAI_TOOL_UNSUPPORTED.clear();
   // ระยะ 3: bucket ใหม่ต้องเคลียร์ด้วย — ไม่งั้น state ค้างข้ามเทสทำผลพังผวน
   GROQ_BUCKET.clear(); WAI_BUCKET.length = 0;
   GROQ_STICKY.clear();
@@ -649,7 +653,7 @@ function workersAIProvider(env, model = {}) {
       const payload = [{ role: "system", content: system }, ...messages];
       // ใช้ binding เป็นหัวใจ (โหมดเดียวต่อโมเดล) — โหมด rest เป็นเสริมเฉพาะเมื่อไม่มี binding
       const modes = env.AI ? ["binding"] : [env.CF_API_TOKEN && env.CF_ACCOUNT_ID ? "rest" : null].filter(Boolean);
-      const models = [...new Set([model?.workersAi, ...WORKERS_AI_MODELS].filter(Boolean))];
+      const models = [...new Set([...(Array.isArray(model?.workersAi) ? model.workersAi : []), ...WORKERS_AI_MODELS].filter(Boolean))];
       const attempts = [];
       for (const modelName of models) {
         for (const mode of modes) {
@@ -869,6 +873,7 @@ async function toolChat(env, { system, messages, tools, maxTokens = 2000, kind =
   const wb = await canSpend(env, "workers-ai").catch(() => ({ ok: true }));
   if (env.AI && wb.ok) {
     for (const modelName of WORKERS_AI_MODELS) {
+      if (WAI_TOOL_UNSUPPORTED.has(modelName)) continue; // v19.4: โมเดลนี้ไม่รองรับ tool-calling
       if (cooldownUntil("workers-ai")) break; // โควตา 4006 พักทั้ง provider
       if (waiBucketFull()) { // ระยะ 3: burst เกิน 30 call/นาที — ส่งต่อให้ Groq แทนการเผา neurons รัว
         attempts.push(`workers-ai: เพดานชั่วคราว ${WAI_BUCKET_SIZE} call/นาที — ไปชั้นถัดไป`);
@@ -883,6 +888,12 @@ async function toolChat(env, { system, messages, tools, maxTokens = 2000, kind =
       } catch (err) {
         WAI_BUCKET.push(Date.now()); // พลาดก็นับ — กัน retry รัวทำ 4006 เร็วขึ้น
         attempts.push(`${short}: ${String(err.message).slice(0, 90)}`);
+        // v19.4: 5006/oneOf = "โมเดลนี้ไม่รองรับรูปแบบ tool-calling" ไม่ใช่โควตา — ข้ามโมเดลนี้ไปเลย
+        //   ห้ามนับ fail-streak ของ provider (เดิมพัก workers-ai ทั้งยวดทั้งที่ gpt-oss-120b ใช้ได้)
+        if (/5006|oneOf|required properties/i.test(String(err.message))) {
+          WAI_TOOL_UNSUPPORTED.add(modelName);
+          continue;
+        }
         recordProviderFail("workers-ai");
         // 4006 = โควตารายวันหมด → พักทั้ง provider จนถึงเที่ยงคืน UTC (ไม่ยิงเปล่าทุก step)
         if (String(err.message).includes("4006") || String(err.message).includes("daily free allocation")) {
