@@ -382,7 +382,7 @@ async function runChat(env, task, { budgetMs = 24e3 } = {}) {
         const txt = cleanReply(fb.text).trim();
         if (txt) {
           await save();
-          return { done: true, text: txt, actions: [...outcomes] }; // v15: ไม่ตัด — ปลายทางแยกส่ง (splitSmart)
+          return { done: true, text: txt, actions: [...outcomes], steps }; // v15: ไม่ตัด — ปลายทางแยกส่ง (splitSmart)
         }
       } catch (err2) {
         err.message += " | fallback: " + String(err2.message).slice(0, 200);
@@ -432,7 +432,7 @@ async function runChat(env, task, { budgetMs = 24e3 } = {}) {
         return { done: true, text: "NOOP", actions: [] };
       }
       await save();
-      return { done: true, text: txt, actions: [...outcomes] }; // v15: เต็ม — ปลายทางแยกส่ง
+      return { done: true, text: txt, actions: [...outcomes], steps }; // v15: เต็ม — ปลายทางแยกส่ง
     }
 
     msgs.push({ role: "assistant", content: message.content ?? null, tool_calls: calls.map((t) => ({ id: t.id, type: "function", function: { name: t.function.name, arguments: t.function.arguments || "{}" } })) });
@@ -679,7 +679,7 @@ async function processTask(env, taskId, opts) {
   }
   // v6: งานสนทนาเก็บแค่ "บันทึกการลงมือ" (ถ้ามี) — ไม่เก็บเนื้อหาคำตอบ
   const actionsLog = result.actions?.length ? result.actions : (result.v2 ? [String(result.text ?? "")] : null);
-  await finishTask(env, locked, result.text, "done", actionsLog, opts2);
+  await finishTask(env, locked, result.text, "done", actionsLog, { ...opts2, steps: result.steps });
   // v12: ส่ง actions กลับด้วย — ด่าน VERIFY ของ v12 ต้องเห็น 'การลงมือจริง' ไม่ใช่แค่คำพูดสรุป
   return { done: true, text: result.text, actions: actionsLog ?? [] };
 }
@@ -739,8 +739,8 @@ async function finishTaskInner(env, task, text, status, actionsLog, opts = {}) {
   try {
     const startedAt = Number(opts.startedAt) || Date.parse(task.created_at) || Date.now();
     await audit(env, task.role ?? "system", `trace:v14:task`, {
-      task_id: task.id, source: task.source, status, steps: task.steps ?? 0,
-    }, true, `ms=${Date.now() - startedAt} steps=${task.steps ?? 0} source=${task.source} status=${status}`);
+      task_id: task.id, source: task.source, status, steps: opts.steps ?? task.steps ?? 0,
+    }, true, `ms=${Date.now() - startedAt} steps=${opts.steps ?? task.steps ?? 0} source=${task.source} status=${status}`);
   } catch { /* ไม่ให้ trace กระทบงานหลัก */ }
   const body = String(text ?? "").trim();
   // v8 แก้บัค "สถานะเสร็จแต่ result ว่างเปล่า": งานสนทนา (owner/member) เก็บ "สรุปสั้น" ลง result เสมอ

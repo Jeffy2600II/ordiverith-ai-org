@@ -141,11 +141,13 @@ async function handleInternal(request, env, ctx, url) {
     // v20 idempotency: ข้อความ Discord หนึ่งฉบับ = งานเดียว (กัน retry ของ gateway สร้างซ้ำ)
     //   ใช้ reply_message_id เป็น natural key (ไม่ต้องเพิ่มคอลัมน์) — ถ้ามีงานเปิดอยู่แล้วให้งานเดิม
     if (body.message_id) {
+      const dupSince = new Date(Date.now() - 10 * 60e3).toISOString();
       const dup = (await sb(env, "GET",
-        `agent_tasks?reply_message_id=eq.${encodeURIComponent(String(body.message_id))}&status=eq.open&select=id&limit=1`
+        `agent_tasks?reply_message_id=eq.${encodeURIComponent(String(body.message_id))}&created_at=gte.${encodeURIComponent(dupSince)}&select=id,status&limit=1`
       ).catch(() => null))?.[0];
       if (dup?.id) {
-        return Response.json({ ok: true, task_id: dup.id, status: "pending", text: null, duplicate: true });
+        // v20 idempotency: ข้อความเดียวกันใน 10 นาที = งานเดิม (แม้งานแรกจะจบแล้ว)
+        return Response.json({ ok: true, task_id: dup.id, status: dup.status ?? "done", text: null, duplicate: true });
       }
     }
     const created = await sb(env, "POST", "agent_tasks", {
