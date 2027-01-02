@@ -86,3 +86,10 @@
 ### ที่ยังค้าง
 - เปิด flag `workflow_mode=on` หลังตรวจ production แล้ว (ทำหลัง deploy รอบนี้)
 - RPC mem_* (ความจำยังเดิน config fallback — งานออกแบบ DDL แยก) · LLM-judge eval (เฟส 3)
+
+### v20.2b — แก้ workflow class ให้รันได้จริง (พบจาก E2E บน production)
+- **อาการจริง:** dispatch งาน #420 เข้า at-420 แล้ว instance เงียบ 2 นาที → ตรวจ CF API พบ `status=errored` พร้อม error: *"The entrypoint name AgentTaskFlow refers to a Durable Object class, but the incoming request is trying to invoke it as a stateless worker"* — คลาส Workflow ต้อง `extends WorkflowEntrypoint` (จาก `cloudflare:workflows`)
+- **ค้นพบ latent bug ของ v19:** instances ของ maintenance-flow (`nightly-2026-12-30/31`, `2027-01-01`) **errored ทุกตัว** = งานบ้านกลางคืน (กลั่นความจำ + สำรองสมอง) **ไม่เคยรันเลย 4 วัน** แบบเงียบ ๆ — เพราะ create() "สำเร็จ" จึงไม่ตกไปทาง fallback ที่ออกแบบไว้ (ความเชื่อเดิมใน flows.ts ว่าโมดูลนี้ export แค่ NonRetryableError = เข้าใจผิด)
+- **แก้:** AgentTaskFlow + MaintenanceFlow ทั้งคู่ extends WorkflowEntrypoint · logic ของ AgentTaskFlow แยกไป `task-flow-logic.ts` (ทดสอบใน Node ได้ ไม่แตะ cloudflare:workflows) · เติม type ที่ workers-types ยังไม่ประกาศผ่าน `types/workflows-shim.d.ts` · ล็อคบทเรียนด้วย invariant test
+- **สำรองเมื่อ instance errored:** marker มี TTL 2 ชม. — หมดอายุแล้วคิว/DO รับงานต่อเอง (เสื่อมสภาพอย่างปลอดภัย)
+- **หลังแก้ (E2E จริงอีกครั้ง):** ลบ instance เก่า + dispatch งาน #420 ใหม่ → slice-0 รัน processTask จริง (งานถูกเลื่อนเพราะงบ 101/80) → workflow ถอนตัว (give-up) อย่างสง่างาม + ล้าง marker + จด audit — ครบวงจรโดยไม่เผาโควตา

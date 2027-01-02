@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { evaluateAcceptance, wfMarkerKey, filterWorkflowDriven } from "../src/ops/acceptance.ts";
 import { claimReplyOutbox, markReplySent, replyKey, sweepReplyOutbox } from "../src/ops/outbox.ts";
 import { dispatchAgentTask, WORKFLOW_MODE_KEY, WF_DAILY_CAP } from "../src/ops/workflow-registry.ts";
-import { AgentTaskFlow, _setProcessTaskForTest } from "../src/ops/task-flow.ts";
+import { runAgentTaskFlow, _setProcessTaskForTest } from "../src/ops/task-flow-logic.ts";
 import { clearConfigCache } from "../src/data/store.ts";
 
 const PASS = [], FAIL = [];
@@ -33,6 +33,16 @@ const ok = (name, cond, detail = "") => (cond ? PASS : FAIL).push(name + (detail
     index.includes("AgentTaskFlow") && index.includes("finalizePlanTask"));
   ok("wrangler: binding AGENT_FLOW ลงทะเบียน (class AgentTaskFlow)",
     wrangler.includes('binding = "AGENT_FLOW"') && wrangler.includes('class_name = "AgentTaskFlow"'));
+  // v20.2 (บทเรียนจาก production จริง): คลาส Workflow ที่ไม่ extends WorkflowEntrypoint
+  //   create() สำเร็จแต่ instance errored ทันทีทุกตัว — MaintenanceFlow ของ v19 เจอมา 4 วัน
+  const taskFlow = readFileSync(new URL("../src/ops/task-flow.ts", import.meta.url), "utf8");
+  const flows = readFileSync(new URL("../src/ops/flows.ts", import.meta.url), "utf8");
+  ok("flow: AgentTaskFlow extends WorkflowEntrypoint (จาก cloudflare:workflows)",
+    taskFlow.includes("extends WorkflowEntrypoint") && taskFlow.includes('from "cloudflare:workflows"'));
+  ok("flow: MaintenanceFlow extends WorkflowEntrypoint (แก้ bug งานบ้านกลางคืนไม่เคยรัน v19)",
+    flows.includes("extends WorkflowEntrypoint"));
+  ok("flow: logic แยกจากคลาส (ทดสอบใน Node ได้ ไม่ import cloudflare:workflows)",
+    taskFlow.includes("task-flow-logic") && !readFileSync(new URL("../src/ops/task-flow-logic.ts", import.meta.url), "utf8").includes('from "cloudflare:workflows"'));
 }
 
 // ═══ mock ฐานข้อมูล (Supabase REST จำลอง — ตามแบบ v20-phase1) ═══
@@ -211,8 +221,7 @@ const PAYLOAD = (taskId, extra = {}) => ({ payload: { taskId, ...extra }, instan
   state.plans["2027-01-02"] = [{ id: 1, plan_date: "2027-01-02", slot_time: "03:00", role: "cto", status: "running", goal: "x", done_condition: "y" }];
   _setProcessTaskForTest(async () => ({ done: true, text: "เสร็จแล้ว" }));
   const { step, calls } = makeStepRecorder();
-  const flow = new AgentTaskFlow({}, env);
-  const r = await flow.run(PAYLOAD(401, { plan: { date: "2027-01-02", slotTime: "03:00" } }), step);
+  const r = await runAgentTaskFlow(env, { taskId: 401, plan: { date: "2027-01-02", slotTime: "03:00" } }, step);
   ok("flow: done → finalize + คืน done:true", r.done === true && calls.do.includes("slice-0") && calls.do.includes("finalize"));
   ok("flow: finalize จด acceptance + ตราผล session แผน",
     state.audits.some((a) => a.tool === "v20:acceptance" && a.args?.task_id === 401 && a.ok === true) &&
@@ -228,7 +237,7 @@ const PAYLOAD = (taskId, extra = {}) => ({ payload: { taskId, ...extra }, instan
   let n = 0;
   _setProcessTaskForTest(async () => { n++; return n < 3 ? undefined : { done: true }; });
   const { step, calls } = makeStepRecorder();
-  const r = await new AgentTaskFlow({}, env).run(PAYLOAD(402), step);
+  const r = await runAgentTaskFlow(env, PAYLOAD(402).payload, step);
   ok("flow: งบหมดกลางทาง = slice ถัดไปทำต่อ (ไม่เริ่มใหม่)", n === 3 && calls.do.filter((x) => x.startsWith("slice-")).length === 3 && r.done === true,
     `n=${n} slices=${calls.do.filter((x) => x.startsWith("slice-")).length}`);
   _setProcessTaskForTest(null);
@@ -239,21 +248,21 @@ const PAYLOAD = (taskId, extra = {}) => ({ payload: { taskId, ...extra }, instan
   state.tasks[403] = { id: 403, status: "open", result: null, steps: 0, role: "cto" };
   _setProcessTaskForTest(async () => ({ done: false, queued_for_reset: true, retry_in_ms: 36e5 }));
   const { step, calls } = makeStepRecorder();
-  const r = await new AgentTaskFlow({}, env).run(PAYLOAD(403), step);
+  const r = await runAgentTaskFlow(env, PAYLOAD(403).payload, step);
   ok("flow: queued_for_reset = ถอนตัว (คิวรอโควตาเป็นเจ้าของต่อ)", r.gave_up === true && calls.do.includes("give-up") && state.audits.some((a) => a.tool === "v20:wf_gave_up"));
   ok("flow: give-up ล้าง marker", state.deletedKeys.includes(wfMarkerKey(403)));
 
   // deferred (งบงานอัตโนมัติหมด ถูกเลื่อน 2 ชม. แล้ว) = ถอนตัวหลัง slice เดียว
   const rec3b = makeStepRecorder();
   _setProcessTaskForTest(async () => ({ done: false, deferred: true }));
-  const r3b = await new AgentTaskFlow({}, env).run(PAYLOAD(408), rec3b.step);
+  const r3b = await runAgentTaskFlow(env, PAYLOAD(408).payload, rec3b.step);
   ok("flow: deferred = ถอนตัวทันที (ไม่ไล slice เผา steps)",
     r3b.gave_up === true && rec3b.calls.do.filter((x) => x.startsWith("slice-")).length === 1);
 
   // waiting (รอเพื่อนร่วมทีม) = ถอนตัวหลัง slice เดียว
   const rec3c = makeStepRecorder();
   _setProcessTaskForTest(async () => ({ done: false, waiting: true }));
-  const r3c = await new AgentTaskFlow({}, env).run(PAYLOAD(409), rec3c.step);
+  const r3c = await runAgentTaskFlow(env, PAYLOAD(409).payload, rec3c.step);
   ok("flow: waiting = ถอนตัว (ระบบเดิมปลุกต่อ)", r3c.gave_up === true && rec3c.calls.do.filter((x) => x.startsWith("slice-")).length === 1);
 
   // undefined + not_before ในอนาคต (retry ถูกจัดแล้ว) = ถอนตัว ไม่ไล slice
@@ -262,7 +271,7 @@ const PAYLOAD = (taskId, extra = {}) => ({ payload: { taskId, ...extra }, instan
   const rec3d = makeStepRecorder();
   let n3d = 0;
   _setProcessTaskForTest(async () => { n3d++; return undefined; });
-  const r3d = await new AgentTaskFlow({}, env).run(PAYLOAD(410), rec3d.step);
+  const r3d = await runAgentTaskFlow(env, PAYLOAD(410).payload, rec3d.step);
   ok("flow: retry ถูกจัดเวลาแล้ว (not_before อนาคต) = ถอนตัว",
     r3d.gave_up === true && n3d === 1 && /not_before/.test(String(r3d.reason)), JSON.stringify(r3d));
   _setProcessTaskForTest(null);
@@ -273,7 +282,7 @@ const PAYLOAD = (taskId, extra = {}) => ({ payload: { taskId, ...extra }, instan
   state.tasks[404] = { id: 404, status: "done", result: "จบโดยคิวแล้ว", steps: 1, role: "cto" };
   _setProcessTaskForTest(async () => ({ done: false, busy: true }));
   const { step, calls } = makeStepRecorder();
-  const r = await new AgentTaskFlow({}, env).run(PAYLOAD(404), step);
+  const r = await runAgentTaskFlow(env, PAYLOAD(404).payload, step);
   ok("flow: busy + งานจบไปแล้ว (คิวทำ) = finalize ไม่ทิ้งผล", r.done === true && calls.do.includes("finalize"));
   _setProcessTaskForTest(null);
 
@@ -281,7 +290,7 @@ const PAYLOAD = (taskId, extra = {}) => ({ payload: { taskId, ...extra }, instan
   s2.tasks[405] = { id: 405, status: "open", result: null, steps: 0, role: "cto" };
   _setProcessTaskForTest(async () => ({ done: false, busy: true }));
   const rec2 = makeStepRecorder();
-  const r2 = await new AgentTaskFlow({}, env).run(PAYLOAD(405), rec2.step);
+  const r2 = await runAgentTaskFlow(env, PAYLOAD(405).payload, rec2.step);
   ok("flow: busy ต่อเนื่อง = give-up หลังงีบ 2 ครั้ง (ไม่วนกิน steps ฟรี)",
     r2.gave_up === true && rec2.calls.sleep.filter((s) => s.name.startsWith("busy-")).length === 2,
     `sleeps=${JSON.stringify(rec2.calls.sleep)}`);
@@ -293,7 +302,7 @@ const PAYLOAD = (taskId, extra = {}) => ({ payload: { taskId, ...extra }, instan
   state.tasks[406] = { id: 406, status: "open", result: null, steps: 0, role: "cto" };
   _setProcessTaskForTest(async () => { throw new Error("supabase 503"); });
   const { step, calls } = makeStepRecorder();
-  const r = await new AgentTaskFlow({}, env).run(PAYLOAD(406), step);
+  const r = await runAgentTaskFlow(env, PAYLOAD(406).payload, step);
   ok("flow: slice พังติดกัน 2 ครั้ง = give-up (ห้าม throw ให้ instance ตาย)", r.gave_up === true && calls.sleep.some((s) => s.name.startsWith("recover-")));
   _setProcessTaskForTest(null);
 }
@@ -304,7 +313,7 @@ const PAYLOAD = (taskId, extra = {}) => ({ payload: { taskId, ...extra }, instan
   let n407 = 0;
   _setProcessTaskForTest(async () => { n407++; return undefined; });
   const { step, calls } = makeStepRecorder();
-  const r = await new AgentTaskFlow({}, env).run(PAYLOAD(407, { maxSlices: 3 }), step);
+  const r = await runAgentTaskFlow(env, PAYLOAD(407, { maxSlices: 3 }).payload, step);
   ok("flow: ครบ maxSlices = give-up คืนระบบเดิม (งานไม่หาย — history เช็คพอยต์แล้ว)",
     r.gave_up === true && n407 === 3 && calls.do.filter((x) => x.startsWith("slice-")).length === 3 && calls.do.includes("give-up"));
   _setProcessTaskForTest(null);
@@ -312,7 +321,7 @@ const PAYLOAD = (taskId, extra = {}) => ({ payload: { taskId, ...extra }, instan
 {
   // 5g) payload เสีย = ไม่พัง
   const { step } = makeStepRecorder();
-  const r = await new AgentTaskFlow({}, env).run({ payload: {}, instanceId: "x", timestamp: new Date() }, step);
+  const r = await runAgentTaskFlow(env, {}, step);
   ok("flow: payload ไม่มี taskId = ตอบ error เฉย ๆ (ไม่ throw)", r && r.error === "bad-payload");
 }
 
