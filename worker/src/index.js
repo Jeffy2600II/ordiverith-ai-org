@@ -16,9 +16,9 @@ import { processTask } from "./conversation/loop.js";
 import { tick } from "./org/autonomy.js";
 import { GATEWAY_CODE } from "./platform/gateway.js";
 import { guardedExec } from "./safety/gate-action.js";
-import { describePendingRow, lockPendingCard } from "./safety/approvals.js";
+import { describePendingRow, lockPendingCard } from "./safety/approvals.ts";
 import { describeAction, safeText } from "./safety/gate-output.js";
-import { whoIs, denyMessage } from "./safety/people.js"; // v17 3D: สิทธิ์ทีมมนุษย์ owner/staff/member
+import { whoIs, denyMessage } from "./safety/people.ts"; // v17 3D: สิทธิ์ทีมมนุษย์ owner/staff/member
 import { workingApprovalCard, decidedApprovalCard } from "./platform/ui.js";
 import { commitModal, commitMatches, snapshotOf, archiveInstead, IRREVERSIBLE } from "./safety/gate-intent.js";
 import { addGrant, addDenial, maybeProposePermissionMeeting, permissionsSummary } from "./org/permissions.js";

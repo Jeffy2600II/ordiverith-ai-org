@@ -35,7 +35,7 @@ import { nightlyMaintenance, backupMemory } from "../memory/memory.js";
 import { researchTick } from "../memory/research.js";
 import { describeAction } from "../safety/gate-output.js";
 import { pushStaleInitiatives } from "./initiatives.js";
-import { REMIND_AFTER_HOURS } from "../safety/approvals.js";
+import { REMIND_AFTER_HOURS } from "../safety/approvals.ts";
 
 // ───────── v20.1c: dispatch งาน open เข้าคิว (แยกเป็นฟังก์ชันแรกของ tick) ─────────
 // หลักการ: ขั้นตอนนี้เบา (query ไม่กี่รอบ + queue send) แต่เป็น "หัวใจ" ของระบบ —

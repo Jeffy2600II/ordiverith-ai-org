@@ -47,7 +47,7 @@ ok("3C: แสดงรายงานเรียนรู้ล่าสุด
 ok("3C: ไทยล้วน อ่านอย่างเดียว รีเฟรช 15 วิ (เดิมคงไว้)", panelSrc.includes('content="15"') && panelSrc.includes("lang=\"th\""));
 
 // ═══ 3D: สิทธิ์ทีมมนุษย์ ═══
-const { whoIs, denyMessage } = await import("../../src/safety/people.js");
+const { whoIs, denyMessage } = await import("../../src/safety/people.ts");
 const OWNER = "111", STAFF = "222", MEMBER = "333";
 const cfg = { owner_id: OWNER, staff_ids: `${STAFF},444` };
 const wOwner = await whoIs({}, OWNER, cfg);

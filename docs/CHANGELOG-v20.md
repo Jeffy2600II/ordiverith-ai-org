@@ -115,3 +115,12 @@
 - **deterministic ยังเป็นด่านหลัก:** judge เป็นมิติคุณภาพเพิ่ม — คะแนน judge ไม่ override ผล must_use/must_not_use/no_fake_success และ exit code ยังมาจาก deterministic critical เหมือนเดิม · critical ของ judge แสดงเป็นธง ⚠ พร้อม note ให้ owner อ่าน
 - **ผู้ตัดสินเบื้องต้น:** Z.ai GLM (glm-4.5-flash → glm-4.7-flash สลับเมื่อตัวแรกไม่ว่าง) — คีย์เดียวที่มีฝั่ง dev · smoke test จริงช่วงทำ: Z.ai ตอบ 429 (1305 overloaded — อาการเดียวกับที่บันทึกใน v20.2c) → harness รายงาน "ไม่มีคะแนน" ตามออกแบบ รอคลายแล้วรัน `--judge-from` ใหม่ได้ทันที · บันทึกข้อจำกัดไว้ในทุกรายงาน (โมเดลผู้ตัดสินอาจมีอคติ — กรณีสำคัญควรมีมนุษย์ตรวจกลับ)
 - **ทดสอบ:** ชุดใหม่ `v20-judge.test.mjs` 33 ข้อ (rubric ครบ 10 มิติ · blind · parser ทน/เข้ม · summarize รายมิติ · compare ธง regress + ไม่ธงเมื่อ n<3 · callJudge fallback โมเดล/ล้มทั้งหมด/ไม่มี key · CLI --compare จบในตัว · dry-run ของเดิมไม่พัง) · รวม 24 ชุดผ่านครบ · `worker/eval/reports/` ไม่ commit (.gitignore — มี snapshot คำตอบจริง)
+
+## v20.3e (Phase 3) — ย้าย TS ต่อ: safety 2 ไฟล์แรก (people + approvals)
+วันที่: 2 มกราคม 2027 · ตาม ADR-6 strangler fig — ย้ายทีละไฟล์พร้อมชุดทดสอบเดิมคุมพฤติกรรม
+
+- **people.js → people.ts (31 บรรทัด):** เพิ่ม type `PeopleLevel`/`Who` — ตรรกะเดิม 100%
+- **approvals.js → approvals.ts (109 บรรทัด):** เพิ่ม type `Requester`/`PendingRow` + ใช้ generic `sb<T>` ของ store.ts ให้ row มี type · จุดเดียวที่ต้อง cast แบบกว้าง: `approvalCard()` จาก ui.js (ยังเป็น JS — inferred type ของ embed ไม่มี fields) พร้อมคอมเมนต์อธิบาย
+- **อัปเดตผู้เรียก 8 จุด:** tools/index/meetings/autonomy/planner (import แบบ static) + gate-action (dynamic import) + phase3-universal.test.mjs (test import) — ทั้งหมดเปลี่ยนแค่นามสกุล import
+- **เหลือต่อรอบหน้า (เรียงตามขนาด):** gate-output (314) → gate-intent (293) → gate-action (406) — ทั้งสามมี test importers ของตัวเอง ต้องย้ายพร้อมแก้ test ในรอบเดียวกัน · หลังจากนั้นเหลือ conversation/memory/mesh/org/platform/tools
+- **ทดสอบ:** typecheck ผ่าน · 24 ชุดผ่านครบ (ไม่แตะพฤติกรรม — ชุดทดสอบเดิมทั้งหมดยังผ่าน)

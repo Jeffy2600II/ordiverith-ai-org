@@ -9,7 +9,7 @@ import { dc } from "../platform/dc.js";
 import { PERSONAS, buildSystemPrompt } from "./persona.js";
 import { TOOLS, postStaff } from "../tools/tools.js";
 import { toolChat } from "../mesh/mesh.js";
-import { createPending } from "../safety/approvals.js";
+import { createPending } from "../safety/approvals.ts";
 import { createGuardedPending, classifyIntent, IRREVERSIBLE } from "../safety/gate-intent.js";
 import { describeAction } from "../safety/gate-output.js";
 

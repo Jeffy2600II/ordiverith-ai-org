@@ -19,7 +19,7 @@ import { PERSONAS, buildSystemPrompt } from "../conversation/persona.js";
 import { recall } from "../memory/memory.js";
 import { sendComponent } from "../platform/dc.js";
 import { meetingCard } from "../platform/ui.js";
-import { createPending } from "../safety/approvals.js";
+import { createPending } from "../safety/approvals.ts";
 
 const ROLES = ["ceo", "coo", "cto", "cmo", "chro"];
 const VOTE_LABEL = { agree: "เห็นด้วย", disagree: "ไม่เห็นด้วย", conditional: "เห็นด้วยแบบมีเงื่อนไข" };

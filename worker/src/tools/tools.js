@@ -17,7 +17,7 @@
 import { dc, sendMessage, dmUser } from "../platform/dc.js";
 import { sb, getConfig, audit, nudgeScheduler } from "../data/store.ts";
 import { remember, recall, memRpc, invalidateChannelFacts } from "../memory/memory.js";
-import { createPending } from "../safety/approvals.js";
+import { createPending } from "../safety/approvals.ts";
 import { describeAction, safeText } from "../safety/gate-output.js";
 import { openMeeting } from "../org/meetings.js";
 import { proposeInitiative, updateInitiative, listInitiatives } from "../org/initiatives.js";

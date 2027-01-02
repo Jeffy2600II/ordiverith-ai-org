@@ -184,7 +184,7 @@ async function guardDiscordApi(env, role, args, opts) {
   // เตะ/timeout ผ่าน discord_api → การ์ดปุ่มกด (ระดับ dangerous)
   if (method === "DELETE" && /^\/guilds\/\d+\/members\/(\d{15,25})$/.test(path)) {
     const uid = path.match(/^\/guilds\/\d+\/members\/(\d{15,25})$/)[1];
-    const { createPending } = await import("./approvals.js");
+    const { createPending } = await import("./approvals.ts");
     const { id } = await createPending(env, { role, tool: "discord_kick_member", args: { user_id: uid }, reason: `ผ่าน discord_api: ${method} ${path}`, requester: opts.requester ?? null, sourceLabel: "discord_api → การ์ดยืนยัน (v13)" });
     return `🛡️ การเตะสมาชิกผ่าน discord_api ต้องผ่านการ์ดยืนยัน #${id} — owner กดอนุมัติแล้วระบบจึงลงมือ`;
   }
