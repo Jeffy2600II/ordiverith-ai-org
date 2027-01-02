@@ -45,3 +45,14 @@
 ### ที่ยังค้าง (เฟส 2)
 - งานอัตโนมัติ (plan/daily) ยังสะสมในคิว (20 งาน open ส่วนใหญ่เป็นงานอัตโนมัติ) — ต้องรอ workflow registry + durable execution ของเฟส 2 ตามแผน
 - eval แบบ LLM-judge (ตรวจคุณภาพคำตอบ ไม่ใช่แค่ deterministic checks) — เฟส 3
+
+## v20.1d–v20.1f — แก้ระบบคิูทั้งเส้นทางที่ไม่เคยทำงานจริง (3 ชั้น)
+วันที่: 2 มกราคม 2027 · ค้นพบระหว่างทดสอบ golden set เคส policy_scope (#445)
+
+ลำดับการแกะ (ทั้งหมดมีหลักฐานจาก wrangler tail / audit จริง):
+1. **v20.1c (wake gap):** งาน #445 (CHRO) ค้าง open 30+ นาที — computeNextWake ข้ามงานที่ถูก lock ทั้งที่ lock หมดอายุไปแล้ว → ไม่มี alarm มาเก็บ → รอ cron รายชั่วโมง · แก้: ปลุกที่จุด lock หมดอายุ +5 วิ (self-healing)
+2. **v20.1d (dispatch starvation):** tick ยังไม่ถึงขั้นส่งงานเข้าคิวเลย — ขั้น dispatch อยู่ "ท้ายสุด" หลัง heartbeat/research/planner ที่กินงบ ctx.waitUntil ~30 วิ (log: DO tick 09:46 กับ cron 10:00 สร้างแผนได้ แต่ไม่มีงานถูก dispatch) · แก้: แยก dispatchOpenTasks() เรียกเป็นขั้นแรกของ tick
+3. **v20.1e (queue parse):** ข้อความที่ส่งเข้าคิวได้ก็ตายที่ปลายทาง — `JSON.parse(m.body)` ทั้งที่ Cloudflare Queues ส่ง body มาเป็น object แล้ว → `"[object Object]" is not valid JSON` ทุกข้อความ = **เส้นทางคิวทั้งเส้น (v19.2) ไม่เคยทำงานเลย** (คือต้นเหตุจริงของ "งานอัตโนมัติ 0/18 สำเร็จ" ในรายงาน v20 ไม่ใช่ที่โมเดล) · แก้: bodyOf() รองรับทั้ง string และ object
+4. **v20.1f (planner quota burn):** หลังคิวกลับมาทำงาน เจอ v18:plan_created ถี่ 3 ครั้ง/70 วิ — INSERT ลง agent_plans ล้มด้วย `permission denied for sequence agent_plans_id_seq` (migration 0011 ให้สิทธิ์ตารางแต่ลืม sequence) → ensureDailyPlan สร้างแผนใหม่ทุก tick เผาโมเดล ~1200 token ทุก 30-60 วิ · แก้ฝั่งโค้ด: INSERT ล้ม → จำ TABLE_OK=false + ถอยไปเขียน config · แก้ฝั่ง DB: `supabase/migrations/0012_grants_write_and_sequences.sql` รอ owner รัน
+
+ผลรวมหลัง deploy: คิว process งานจริงครั้งแรกตั้งแต่ v19.2 (audit 10:13 เห็น CHRO/COO รันเครื่องมือผ่านคิว) · ข้อจำกัดที่เหลือ: free tier จำกัด 50 subrequest/invocation ทำให้งาน tool-loop ยาวตายกลางทางเป็นระยะ — กลไก retry (lock หมด → DO ปลุก → dispatch ใหม่) ต่องานให้ไล่ทีละส่วนจนจบ (การแก้ถาวรคือ workflow checkpoint ตามแผนเฟส 2) · RPC mem_* ยังไม่ถูกสร้างใน Supabase (ความจำเดิน config fallback — ต้องออกแบบ DDL แยก)
