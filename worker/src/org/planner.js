@@ -81,6 +81,10 @@ async function initiativesSnapshot(env) {
 }
 
 // ── ที่เก็บแผน: ตารางก่อน ถ้าไม่มีใช้ config ──
+// v20.1f (เคสจริง 2 ม.ค.): ตรวจแค่ SELECT ได้ไม่พอ — migration 0011 ให้ SELECT แต่ลืม
+//   grant sequence ทำให้ INSERT พังเงียบ ๆ → ensureDailyPlan สร้างแผนใหม่ทุก tick
+//   (เผาโมเดล ~1200 token ทุก 30-60 วิ ต่อกันหลายชั่วโมง) — ตอนนี้ INSERT ล้มแล้ว
+//   จะ "จำ" ว่าตารางเขียนไม่ได้ (ต่อ isolate) แล้วถอยไปเขียน config แทน
 let TABLE_OK = null;
 async function plansTable(env) {
   if (TABLE_OK !== null) return TABLE_OK;
@@ -91,9 +95,12 @@ async function plansTable(env) {
   return TABLE_OK;
 }
 async function readPlans(env, date) {
+  let rows = [];
   if (await plansTable(env)) {
-    return (await sb(env, "GET", `agent_plans?plan_date=eq.${date}&select=*&order=slot_time.asc`).catch(() => [])) ?? [];
+    rows = (await sb(env, "GET", `agent_plans?plan_date=eq.${date}&select=*&order=slot_time.asc`).catch(() => [])) ?? [];
   }
+  if (rows.length) return rows;
+  // ตารางว่าง → ตรวจ config ด้วยเสมอ (แผนอาจถูกเขียนลง config ตอน INSERT ตารางพัง)
   const cfg = await getConfig(env).catch(() => ({}));
   try { return JSON.parse(cfg?.[`plan_${date}`] || "[]"); } catch { return []; }
 }
@@ -162,16 +169,23 @@ async function ensureDailyPlan(env, now = new Date()) {
     source = "fallback";
   }
 
+  // v20.1f: เขียนแผนลงตาราง ถ้า INSERT ล้ม (เช่น sequence 403 — เคสจริง) ให้ถอยไป
+  //   เขียน config + จำว่าตารางเขียนไม่ได้ใน isolate นี้ — กันวงจรสร้างแผนใหม่ทุก tick
+  let wrote = false;
   if (await plansTable(env)) {
+    wrote = true;
     for (const s of sessions) {
-      await sb(env, "POST", "agent_plans", { plan_date: date, ...s }, "return=minimal").catch(() => {});
+      await sb(env, "POST", "agent_plans", { plan_date: date, ...s }, "return=minimal")
+        .catch(() => { wrote = false; });
     }
-  } else {
+    if (!wrote) TABLE_OK = false; // isolate นี้ใช้ config ต่อไป (isolate ใหม่จะลองตารางอีกครั้ง)
+  }
+  if (!wrote) {
     await writePlans(env, date, sessions.map((s) => ({ ...s, id: `${date}-${s.slot_time}`, status: "planned", result: null })));
   }
-  await audit(env, "system", "v18:plan_created", { date, sessions: sessions.length, source }, true,
-    `สร้างแผน ${sessions.length} ช่วง (${source})`).catch(() => {});
-  return { mode, created: sessions.length, source };
+  await audit(env, "system", "v18:plan_created", { date, sessions: sessions.length, source, store: wrote ? "table" : "config" }, true,
+    `สร้างแผน ${sessions.length} ช่วง (${source}${wrote ? "" : " · เก็บใน config เพราะตารางเขียนไม่ได้"})`).catch(() => {});
+  return { mode, created: sessions.length, source, store: wrote ? "table" : "config" };
 }
 
 // ── ทำงานตามแผน: 1 session ต่อรอบ (WIP=1) ──
