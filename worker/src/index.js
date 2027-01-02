@@ -826,9 +826,17 @@ export default {
   async queue(batch, env, ctx) {
     // v19.2: queue consumer มีเวลาถึง 15 นาที/batch — จุดที่ถูกต้องของงาน tool-loop ยาว
     //   (tick เดิมใช้ waitUntil ซึ่งถูกฆ่าที่ ~30 วิ = ต้นเหตุงานอัตโนมัติค้างข้ามวัน)
+    // v20.1e (แก้ด้วยหลักฐานจาก wrangler tail จริง): Cloudflare Queues ส่ง body
+    //   มาเป็น object ที่ deserialize แล้ว ไม่ใช่ string — JSON.parse(m.body) เดิมโดน
+    //   "[object Object]" is not valid JSON ทุกข้อความ = งานที่ส่งเข้าคิวทั้งเส้น v19.2
+    //   ตายหมดตั้งแต่แรก (เหตุผลที่งานอัตโนมัติ 0/18 สำเร็จและคิวสะสม 20 งาน)
+    const bodyOf = (m) => {
+      if (typeof m.body === "string") { try { return JSON.parse(m.body); } catch { return null; } }
+      return m.body && typeof m.body === "object" ? m.body : null;
+    };
     for (const m of batch.messages) {
       try {
-        const b = JSON.parse(m.body);
+        const b = bodyOf(m);
         if ((b?.type === "task.deferred" || b?.type === "task.run") && b.id) {
           const r = await processTask(env, Number(b.id), { budgetMs: 9e4 });
           // งานแผน: อัปเดตสถานะ session ให้เสร็จ/ล้มเหลวหลังประมวลผลจบ

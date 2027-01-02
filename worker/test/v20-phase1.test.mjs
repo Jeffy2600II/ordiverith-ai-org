@@ -150,6 +150,14 @@ ok("mesh: groq ตรวจ modelSkippedReason ก่อนยิง", mesh.incl
 ok("mesh: groq error จด cls= ใน audit", /cls=\$\{clsG\}/.test(mesh));
 ok("mesh: workers-ai ใช้ classifyModelFailure", mesh.includes("classifyModelFailure(undefined, String(err.message))"));
 
+// ═══ 8) v20.1e: queue consumer ต้อง tolerate body แบบ object (แก้ด้วยหลักฐาน wrangler tail) ═══
+{
+  const idxSrc = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
+  ok("queue: consumer รองรับ body ที่เป็น object แล้ว (ไม่ JSON.parse ตาย — เคสจริง '[object Object]')",
+    /typeof m\.body === "string"/.test(idxSrc) && !/const b = JSON\.parse\(m\.body\)/.test(idxSrc));
+}
+
 console.log(`\n═══ v20 phase-1 tests: ผ่าน ${PASS.length} · พัง ${FAIL.length} ═══`);
 if (FAIL.length) { console.log("พัง:\n" + FAIL.map((x) => "  ✗ " + x).join("\n")); process.exit(1); }
 console.log("✓ ผ่านทั้งหมด");
+
