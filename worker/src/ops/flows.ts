@@ -11,20 +11,15 @@
 //   ทันที ("The entrypoint name ... refers to a Durable Object class") — ผลคือ
 //   instances nightly-2026-12-30/31 และ 2027-01-01 errored ทุกตัว งานบ้านกลางคืน
 //   ไม่เคยรันเลย และ fallback ก็ไม่ทำงานเพราะ create() "สำเร็จ" — แก้โดย extends
-//   (ความเชื่อเดิมว่า "โมดูลนี้ export แค่ NonRetryableError" ไม่ใช่แล้ว — ดู
-//   types/workflows-shim.d.ts ที่เติม type ให้)
+//   (ความเชื่อเดิมว่า "โมดูลนี้ export แค่ NonRetryableError" ถูกครึ่งเดียว —
+//   จริง ๆ WorkflowEntrypoint อยู่ที่ "cloudflare:workers" ไม่ใช่ cloudflare:workflows)
 // ═══════════════════════════════════════════════════════════════════════════
-import { WorkflowEntrypoint } from "cloudflare:workflows";
+import { WorkflowEntrypoint } from "cloudflare:workers";
+import type { WorkflowEvent, WorkflowStep } from "cloudflare:workers";
 import type { Env } from "../types/core.js";
 
-type WFEvent<T> = Readonly<{ payload: T; instanceId: string; timestamp: Date }>;
-interface WFStep {
-  do: (name: string, fn: () => Promise<unknown>, options?: unknown) => Promise<unknown>;
-  sleep: (name: string, duration: string | number) => Promise<void>;
-}
-
 export class MaintenanceFlow extends WorkflowEntrypoint<Env, Record<string, unknown>> {
-  async run(_event: WFEvent<Record<string, unknown>>, step: WFStep): Promise<unknown> {
+  async run(_event: WorkflowEvent<Record<string, unknown>>, step: WorkflowStep): Promise<unknown> {
     // ขั้น 1: กลั่นความจำ (รวมโน้ตเก่า ล้างหมดอายุ)
     await step.do("compact-memory", async () => {
       const { nightlyMaintenance } = await import("../memory/memory.js");

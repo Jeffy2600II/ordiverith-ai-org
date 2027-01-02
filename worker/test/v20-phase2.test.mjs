@@ -37,12 +37,13 @@ const ok = (name, cond, detail = "") => (cond ? PASS : FAIL).push(name + (detail
   //   create() สำเร็จแต่ instance errored ทันทีทุกตัว — MaintenanceFlow ของ v19 เจอมา 4 วัน
   const taskFlow = readFileSync(new URL("../src/ops/task-flow.ts", import.meta.url), "utf8");
   const flows = readFileSync(new URL("../src/ops/flows.ts", import.meta.url), "utf8");
-  ok("flow: AgentTaskFlow extends WorkflowEntrypoint (จาก cloudflare:workflows)",
-    taskFlow.includes("extends WorkflowEntrypoint") && taskFlow.includes('from "cloudflare:workflows"'));
+  ok("flow: AgentTaskFlow extends WorkflowEntrypoint (จาก cloudflare:workers — ไม่ใช่ cloudflare:workflows)",
+    taskFlow.includes("extends WorkflowEntrypoint") && taskFlow.includes('from "cloudflare:workers"'));
   ok("flow: MaintenanceFlow extends WorkflowEntrypoint (แก้ bug งานบ้านกลางคืนไม่เคยรัน v19)",
-    flows.includes("extends WorkflowEntrypoint"));
-  ok("flow: logic แยกจากคลาส (ทดสอบใน Node ได้ ไม่ import cloudflare:workflows)",
-    taskFlow.includes("task-flow-logic") && !readFileSync(new URL("../src/ops/task-flow-logic.ts", import.meta.url), "utf8").includes('from "cloudflare:workflows"'));
+    flows.includes("extends WorkflowEntrypoint") && flows.includes('from "cloudflare:workers"'));
+  ok("flow: logic แยกจากคลาส (ทดสอบใน Node ได้ ไม่ import cloudflare:workers/workflows)",
+    taskFlow.includes("task-flow-logic") &&
+    !readFileSync(new URL("../src/ops/task-flow-logic.ts", import.meta.url), "utf8").includes('from "cloudflare:'));
 }
 
 // ═══ mock ฐานข้อมูล (Supabase REST จำลอง — ตามแบบ v20-phase1) ═══
