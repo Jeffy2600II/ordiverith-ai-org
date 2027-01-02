@@ -39,7 +39,7 @@ ok("3B: วิเคราะห์โค้ดล้วน 0 โทเคน (�
 ok("3B: กันซ้ำครั้งเดียว/สัปดาห์ (learning_last_week)", readFileSync(new URL("../../src/org/learning.js", import.meta.url), "utf8").includes("learning_last_week"));
 
 // ═══ 3C: แดชบอร์ดพื้นฐาน ═══
-const panelSrc = readFileSync(new URL("../../src/ops/panel.js", import.meta.url), "utf8");
+const panelSrc = readFileSync(new URL("../../src/ops/panel.ts", import.meta.url), "utf8");
 ok("3C: section สุขภาพตาข่ายโมเดล (p50/p95/429/cached)", panelSrc.includes("สุขภาพตาข่ายโมเดล") && panelSrc.includes("meshHealth"));
 ok("3C: สถานะชั้นสำรอง Z.ai/OpenRouter บนแดชบอร์ด", panelSrc.includes("ชั้นสำรอง Z.ai / OpenRouter"));
 ok("3C: ลำดับชั้นตรงโค้ดจริง v18 (zai → workers-ai → groq → openrouter)", panelSrc.includes("zai → workers-ai → groq → openrouter"));

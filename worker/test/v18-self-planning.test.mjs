@@ -68,7 +68,7 @@ const wrangler = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf
 const auto = readFileSync(new URL("../src/org/autonomy.js", import.meta.url), "utf8");
 const loop = readFileSync(new URL("../src/conversation/loop.js", import.meta.url), "utf8");
 const planner = readFileSync(new URL("../src/org/planner.js", import.meta.url), "utf8");
-const panel = readFileSync(new URL("../src/ops/panel.js", import.meta.url), "utf8");
+const panel = readFileSync(new URL("../src/ops/panel.ts", import.meta.url), "utf8");
 const mesh = readFileSync(new URL("../src/mesh/mesh.js", import.meta.url), "utf8");
 
 ok("index: scheduler-peek ใช้ computeNextWake", idx.includes("computeNextWake({ tasks:"));

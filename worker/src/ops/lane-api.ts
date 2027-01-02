@@ -1,12 +1,23 @@
-// worker/src/v12api.js — ปากประตู v12: endpoints ภายใน + คำสั่ง /v12 + watchdog รายชั่วโมง
+// worker/src/ops/lane-api.ts — ปากประตู v12: endpoints ภายใน + คำสั่ง /v12 + watchdog รายชั่วโมง
 //   ทุก endpoint ใช้ x-internal-secret เหมือนเส้นอื่น (เรียกจากเทส/แดชบอร์ด/gateway ได้)
 //   คำสั่ง Discord /v12 สำหรับเจ้าของ: ดูสถานะ เปิด/ปิดเลน v12 สร้างงานทดสอบ จำลองโควตาหมด
+// v20.3 (เฟส 3): ย้ายจาก lane-api.js เป็น TypeScript แบบ strict — ตรรกะเดิม 100% เพิ่มแค่ type
+import type { Env } from "../types/core.js";
 import { sb, getConfig, audit } from "../data/store.ts";
-import { createV12Job, v12Tick, v12Status, setV12, runWorkSession, quotaProbeTick, isV12On, V12_ROLES, V12_BUDGET, V12_DENY, loadState, saveState } from "./pipeline.js";
+import { createV12Job, v12Tick, v12Status, setV12, runWorkSession, quotaProbeTick, isV12On, V12_ROLES, V12_BUDGET, V12_DENY, loadState, saveState } from "./pipeline.ts";
 import { postStaff } from "../tools/tools.js";
 
+// รูปร่าง interaction ของ Discord ที่คำสั่ง /v12 ใช้จริง (subset — ไม่ต้องเก็บทั้ง payload)
+interface InteractionLike {
+  member?: { user?: { id?: string } };
+  user?: { id?: string };
+  data?: { options?: Array<{ name?: string; value?: string; options?: Array<{ name?: string; value?: string }> }> };
+  [k: string]: unknown;
+}
+type CommandReply = { content: string; flags?: number };
+
 // ── endpoints ภายใน (POST /internal/v12/...) ──
-export async function handleV12Internal(request, env, url) {
+export async function handleV12Internal(request: Request, env: Env, url: URL): Promise<Response> {
   const p = url.pathname;
 
   if (p === "/internal/v12/status" && request.method === "GET") {
@@ -14,20 +25,23 @@ export async function handleV12Internal(request, env, url) {
   }
 
   if (p === "/internal/v12/switch" && request.method === "POST") {
-    const body = await request.json().catch(() => ({}));
-    if (!["on", "off"].includes(body.on)) return Response.json({ error: "on ต้องเป็น 'on'|'off'" }, { status: 400 });
+    const body = await request.json().catch(() => ({})) as { on?: string };
+    if (!["on", "off"].includes(String(body.on))) return Response.json({ error: "on ต้องเป็น 'on'|'off'" }, { status: 400 });
     return Response.json(await setV12(env, body.on === "on"));
   }
 
   if (p === "/internal/v12/job" && request.method === "POST") {
-    const body = await request.json().catch(() => ({}));
+    const body = await request.json().catch(() => ({})) as { role?: string; goal?: string; done_condition?: string; run_now?: boolean };
     try {
       const job = await createV12Job(env, { role: body.role ?? "ceo", goal: body.goal ?? "", doneCondition: body.done_condition ?? "" });
       // ปลุกกะทันที 1 ห้อง (ทดสอบแบบไม่รอ watchdog)
-      const ran = body.run_now === false ? null : await runWorkSession(env, job.role).catch((e) => ({ ran: false, error: String(e.message ?? e).slice(0, 200) }));
+      // หมายเหตุ v20.3: ต้นฉบับอ่าน job.role ซึ่งไม่มีในผลลัพธ์ของ createV12Job (= undefined)
+      //   เพื่อ "ห้ามเปลี่ยนพฤติกรรม" ในรอบย้าย TS จึงคง undefined นี้ไว้เหมือนเดิม (ไม่ถือว่าเป็นการแก้บั๊กที่นี่)
+      const jobRole = (job as { role?: string }).role as string | undefined;
+      const ran = body.run_now === false ? null : await runWorkSession(env, jobRole as string).catch((e: unknown): Record<string, unknown> => ({ ran: false, error: String((e as Error)?.message ?? e).slice(0, 200) }));
       return Response.json({ ok: true, job, session: ran });
     } catch (e) {
-      return Response.json({ error: String(e.message ?? e).slice(0, 300) }, { status: 400 });
+      return Response.json({ error: String((e as Error)?.message ?? e).slice(0, 300) }, { status: 400 });
     }
   }
 
@@ -55,17 +69,17 @@ export async function handleV12Internal(request, env, url) {
 
   // กะเดี่ยว (ทดสอบห้องเดียวแบบไม่รอเวลาทำการ)
   if (p === "/internal/v12/session" && request.method === "POST") {
-    const body = await request.json().catch(() => ({}));
-    const role = V12_ROLES.includes(body.role) ? body.role : "ceo";
-    return Response.json(await runWorkSession(env, role).catch((e) => ({ ran: false, error: String(e.message ?? e).slice(0, 300) })));
+    const body = await request.json().catch(() => ({})) as { role?: string };
+    const role = V12_ROLES.includes(String(body.role)) ? String(body.role) : "ceo";
+    return Response.json(await runWorkSession(env, role).catch((e: unknown): Record<string, unknown> => ({ ran: false, error: String((e as Error)?.message ?? e).slice(0, 300) })));
   }
 
   return Response.json({ error: "ไม่มี endpoint นี้ใน v12" }, { status: 404 });
 }
 
 // ── คำสั่ง Discord /v12 — หน้าต่างควบคุมของเจ้าของ (ผู้ตัดสินใจเท่านั้น ไม่ใช่ผู้เฝ้า) ──
-export async function v12Command(interaction, env) {
-  const cfg = await getConfig(env).catch(() => ({}));
+export async function v12Command(interaction: InteractionLike, env: Env): Promise<CommandReply> {
+  const cfg = await getConfig(env).catch(() => ({}) as Record<string, unknown>);
   const userId = interaction.member?.user?.id ?? interaction.user?.id;
   if (userId !== cfg.owner_id) {
     return { content: "เฉพาะเจ้าของเซิร์ฟเวอร์เท่านั้นที่ใช้คำสั่ง /v12", flags: 64 };
@@ -98,7 +112,7 @@ export async function v12Command(interaction, env) {
     const done = sub?.options?.find((o) => o.name === "done")?.value ?? "";
     if (!goal || !done) return { content: "ต้องระบุทั้ง goal และ done (เงื่อนไขความสำเร็จ) — งาน v12 ห้ามไม่มี done-condition", flags: 64 };
     const job = await createV12Job(env, { role, goal, doneCondition: done });
-    const ran = await runWorkSession(env, role).catch((e) => ({ ran: false, error: String(e.message ?? e).slice(0, 200) }));
+    const ran = await runWorkSession(env, role).catch((e: unknown): Record<string, unknown> => ({ ran: false, error: String((e as Error)?.message ?? e).slice(0, 200) }));
     return { content: `สร้างงาน v12 **#${job.id}** ให้ **${role.toUpperCase()}** แล้ว (done-condition: ${done.slice(0, 150)})\nกะแรก: ${JSON.stringify(ran).slice(0, 300)}` };
   }
 
@@ -125,7 +139,7 @@ export async function v12Command(interaction, env) {
 
 // ตรวจสอบว่า tick ปกติของระบบควรเรียก v12Tick ด้วยไหม — เรียกเมื่อนาทีเป็น 0 (รายชั่วโมง)
 //   (cron เดิมยังเดินทุก 5 นาทีให้เลนเดิม — v12 watchdog แยกเป็นรายชั่วโมง ไม่ใช่ตัวขับเคลื่อน)
-export async function maybeV12Tick(env, now = new Date()) {
+export async function maybeV12Tick(env: Env, now = new Date()): Promise<unknown> {
   if (!(await isV12On(env))) return null;
   if (now.getUTCMinutes() !== 0) return null; // รายชั่วโมงพอ (10 กะ/วันกระจายเองตามคิว)
   return v12Tick(env, now);

@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "name": "worker-gateway-api",
+  "description": "ข้อตกลง (contract) ระหว่าง Cloudflare Worker กับ Gateway บน Render — v20.3 Phase 3 (ADR-6) ตัวเดียวที่ทั้งสองฝั่งอ้างอิง แก้ที่นี่ที่เดียว แล้วให้ test/v20-contract.test.mjs บังคับใช้สองฝั่ง: (ก) ฝั่ง gateway ส่ง/อ่านเฉพาะฟิลด์ที่ประกาศไว้ (ข) ฝั่ง worker ตอบตามฟิลด์ที่ประกาศไว้จริง (boot ตัวจริงใน test)",
+  "auth": {
+    "header": "x-internal-secret",
+    "rule": "ทุก endpoint ภายในตรวจ header นี้เทียบ env.INTERNAL_SECRET — ไม่ตรง = 401"
+  },
+  "endpoints": {
+    "/internal/bootstrap": {
+      "method": "GET",
+      "purpose": "gateway ขอ bot_token/app_id ตอนสตาร์ตและทุก 6 ชม.",
+      "response": {
+        "ok": { "type": "boolean" },
+        "worker_base": { "type": "string|null" },
+        "bot_token": { "type": "string|null" },
+        "app_id": { "type": "string|null" },
+        "supabase_url": { "type": "string|null" },
+        "supabase_key": { "type": "string|null" }
+      }
+    },
+    "/internal/task": {
+      "method": "POST",
+      "purpose": "gateway ส่งข้อความที่ mention บอท (หรือ eval runner ส่งแบบ background) ให้ worker ประมวลผลแบบ synchronous ~45 วิ",
+      "request": {
+        "role": { "type": "string", "required": false, "note": "ceo|coo|cto|cmo|chro — default ceo" },
+        "question": { "type": "string", "required": true, "note": "ข้อความหลังตัด mention/คำนำหน้าตำแหน่ง" },
+        "user_id": { "type": "string", "required": true },
+        "username": { "type": "string", "required": false, "note": "ชื่อแสดงผลของผู้ส่ง" },
+        "channel_id": { "type": "string", "required": false, "note": "มีค่า = งานผูกช่องตอบกลับ + typing" },
+        "channel_name": { "type": "string", "required": false },
+        "message_id": { "type": "string", "required": false, "note": "Discord message id — ใช้เป็น idempotency key (10 นาที)" },
+        "channel_context": { "type": "array<{t: string, b: boolean, u: string}>", "required": false, "note": "ข้อความล่าสุดของช่อง เก่า→ใหม่" },
+        "source_type": { "type": "string", "required": false, "note": "'background' = ไม่ typing/ไม่โพสต์สถานะ (eval/ภายใน) — ไม่ส่ง = ผู้ใช้คุยจริง" }
+      },
+      "response": {
+        "ok": { "type": "boolean" },
+        "task_id": { "type": "number", "note": "id งานใน agent_tasks" },
+        "status": { "type": "string", "enum": ["done", "queued", "pending"], "note": "done=ตอบพร้อม · queued=รอโควตารีเซ็ต (ดู queue_text) · pending=ยังไม่จบ รอบถัดไปเก็บต่อ" },
+        "text": { "type": "string|null", "note": "คำตอบผ่านด่าน safeText แล้ว จำกัด 1800 ตัวอักษร — มีค่าเมื่อ status=done" },
+        "queue_text": { "type": "string|null", "note": "ข้อความบอกเวลาโควตารีเซ็ต — มีค่าเมื่อ status=queued" },
+        "retry_in_ms": { "type": "number|null" },
+        "status_message_id": { "type": "string|null", "note": "id ข้อความ '🔎 กำลังตรวจ...' ที่โพสต์ไปแล้ว — gateway เอาไป edit เป็นคำตอบผ่าน /internal/edit-status" },
+        "duplicate": { "type": "boolean", "required": false, "note": "true = message_id เดิมใน 10 นาที ได้งานเดิมกลับมา ไม่สร้างใหม่ (v20 idempotency)" }
+      }
+    },
+    "/internal/edit-status": {
+      "method": "POST",
+      "purpose": "gateway ขอ edit ข้อความสถานะเป็นคำตอบจริง (ผ่านด่าน safeText อีกชั้นที่ worker) — ถ้า ok=false gateway โพสต์คำตอบใหม่แทน คำตอบไม่หาย",
+      "request": {
+        "channel_id": { "type": "string", "required": true },
+        "message_id": { "type": "string", "required": true },
+        "text": { "type": "string", "required": true }
+      },
+      "response": {
+        "ok": { "type": "boolean", "note": "false = edit ไม่สำเร็จ (ข้อความหาย) ให้ gateway โพสต์ใหม่" }
+      }
+    }
+  }
+}

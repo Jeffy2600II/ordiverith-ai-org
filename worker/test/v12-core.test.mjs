@@ -95,7 +95,9 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { execSync } from "node:child_process";
 
 // สร้าง shim: ก๊อป v12core ไป /tmp พร้อม stub dependencies ที่โหนไม่ได้ (db.js/tools.js/agent.js/models.js)
-const SRC = new URL("../src/ops/pipeline.js", import.meta.url).pathname;
+// v20.3: pipeline ย้ายเป็น TypeScript แล้ว — shim จึงต้องเป็น .mts (Node 24 ตัด type ออกให้เอง)
+//   บรรทัด import ทั้ง 4 ใน pipeline.ts ถูกเก็บรูปเดิมเป๊ะเพื่อให้ replace นี้ยังเจอเหมือนเดิม
+const SRC = new URL("../src/ops/pipeline.ts", import.meta.url).pathname;
 let code = readFileSync(SRC, "utf-8");
 code = code
   .replace('import { sb, getConfig, setConfig, audit } from "../data/store.ts";', 'const sb = (...a) => globalThis.__V12DEPS.sb(...a); const getConfig = (...a) => globalThis.__V12DEPS.getConfig(...a); const setConfig = (...a) => globalThis.__V12DEPS.setConfig(...a); const audit = (...a) => globalThis.__V12DEPS.audit(...a);')
@@ -103,8 +105,8 @@ code = code
   .replace('import { chatModel } from "../mesh/mesh.js";', 'const chatModel = (...a) => globalThis.__V12DEPS.chatModel(...a);')
   .replace('import { postStaff } from "../tools/tools.js";', 'const postStaff = (...a) => globalThis.__V12DEPS.postStaff(...a);');
 mkdirSync("/tmp/v12test", { recursive: true });
-writeFileSync("/tmp/v12test/v12core.shim.mjs", code);
-const v12 = await import("/tmp/v12test/v12core.shim.mjs");
+writeFileSync("/tmp/v12test/v12core.shim.mts", code);
+const v12 = await import("/tmp/v12test/v12core.shim.mts");
 
 // ── ชุดทดสอบ ──
 const results = [];

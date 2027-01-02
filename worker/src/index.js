@@ -24,8 +24,8 @@ import { commitModal, commitMatches, snapshotOf, archiveInstead, IRREVERSIBLE } 
 import { addGrant, addDenial, maybeProposePermissionMeeting, permissionsSummary } from "./org/permissions.js";
 import { recentMeetings, describeMeetingRow } from "./org/meetings.js";
 import { recentInitiatives, describeInitiativeRow } from "./org/initiatives.js";
-import { handleDashboard } from "./ops/panel.js";
-import { handleV12Internal, v12Command, maybeV12Tick } from "./ops/lane-api.js";
+import { handleDashboard } from "./ops/panel.ts";
+import { handleV12Internal, v12Command, maybeV12Tick } from "./ops/lane-api.ts";
 import { proactiveTick } from "./org/signals.js"; // v14 ระยะ 7: Signal Watcher
 import { SchedulerDO } from "./ops/clock.ts";
 import { MaintenanceFlow } from "./ops/flows.ts"; // v19: งานหลายขั้น resume ได้
