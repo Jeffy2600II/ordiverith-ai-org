@@ -20,11 +20,15 @@ const args = process.argv.slice(2);
 const flag = (n) => args.includes(`--${n}`);
 const val = (n) => { const i = args.indexOf(`--${n}`); return i >= 0 ? args[i + 1] : null; };
 
-const cfg = Object.fromEntries(
-  fs.readFileSync("/home/z/my-project/config/ordiverith.env", "utf8").split("\n")
-    .filter((l) => l.includes("=") && !l.startsWith("#"))
-    .map((l) => { const i = l.indexOf("="); return [l.slice(0, i).trim(), l.slice(i + 1).trim()]; })
-);
+// config ฝั่ง dev (sandbox) — dry-run ไม่จำเป็นต้องมี ถ้าไฟล์ไม่มี (เช่น บน CI) ใช้ค่าว่าง
+const cfgPath = "/home/z/my-project/config/ordiverith.env";
+const cfg = fs.existsSync(cfgPath)
+  ? Object.fromEntries(
+      fs.readFileSync(cfgPath, "utf8").split("\n")
+        .filter((l) => l.includes("=") && !l.startsWith("#"))
+        .map((l) => { const i = l.indexOf("="); return [l.slice(0, i).trim(), l.slice(i + 1).trim()]; })
+    )
+  : {};
 
 const set = JSON.parse(fs.readFileSync(setPath, "utf8"));
 const cases = set.cases ?? [];
