@@ -1,32 +1,29 @@
 # Universal AI Work & Quality
 
-**Version:** 0.2.0  
-**Status:** Development release; empirical evaluation is still required.
+**Version:** 0.3.0-alpha.2  
+**Maturity:** Experimental prototype  
+**Validation:** Package integrity can be checked; behavioral effectiveness is not yet empirically validated.
 
-A domain-adaptive Agent Skill for reliable, useful, and verifiable work. It combines outcome-oriented reasoning, proportionate planning, evidence-based research, domain-specific quality, and honest delivery reporting.
+A domain-adaptive framework for AI agents to understand outcomes, reason independently, take useful initiative, plan proportionately, execute within authority, verify honestly, and learn from evidence.
 
-## Changes in 0.2.0
-- Planning before consequential execution.
-- Inspection and preservation of existing systems before redesign.
-- Research quality, source evaluation, and decision traceability.
-- Optional Mermaid visual modeling.
-- Domain adaptation beyond software development.
-- Verification/validation distinction and truthful completion reporting.
-- Risk-proportionate human oversight.
-- **Minimal Rules, Maximum Effectiveness** governing both agent behavior and skill evolution.
-- Reusable templates and evaluation materials.
+## Design direction
 
-## Design philosophy
-This is an adaptive framework, not a rigid workflow. Scale rigor to complexity, uncertainty, impact, and reversibility. Load references selectively.
+This prototype deliberately combines:
+- v0.1.0's explicit operating rules, quick judgment, adaptive lifecycle, and honest status reporting;
+- v0.2.0's stronger consequential planning, research discipline, domain-specific quality lenses, and existing-system preservation;
+- explicit intelligent initiative and exploration, with limits against speculative scope expansion and procedural overhead.
 
-## Structure
-- `SKILL.md`: core instructions.
-- `references/`: detailed methods.
-- `templates/`: optional work artifacts.
-- `tests/`: scenarios, rubric, regression cases, and result template.
+## Installation
 
-## Installation and compatibility
-Install through the Agent Skills mechanism supported by your host. Skill discovery, activation, tools, and file permissions are host-specific; a shared Markdown format does not guarantee identical behavior across platforms.
+Expose the complete directory to a compatible Agent Skills host. Host discovery, reference loading, tools, permissions, and script execution vary. Compatibility must be tested on the target host.
 
-## Evaluation status
-Package integrity and required-file checks are performed during archive creation. These checks do not establish model-level effectiveness or cross-platform compatibility. Compare baseline and skill-enabled runs on the target model and host before making effectiveness claims.
+## Contents
+
+- `SKILL.md` — core instructions and progressive-disclosure map.
+- `references/` — task-specific guidance.
+- `tests/` — matched scenarios, rubric, regression cases, and result template.
+- `BASELINE-AUDIT.md` — document-level comparison of v0.1.0 and v0.2.0.
+
+## Validation status
+
+The archives were inspected and this prototype's file/package integrity can be checked. No matched model runs have been performed. See `tests/behavioral-experiment-protocol.md` for the controlled comparison protocol and `PHASE-4.2-STATIC-REVIEW.md` for the current static findings. Do not infer that the prototype improves behavior until comparative testing supports that conclusion.

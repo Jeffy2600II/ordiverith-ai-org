@@ -1,18 +1,18 @@
 # Evaluation Rubric
 
-Score each dimension 1 (poor) to 5 (strong), and record concrete evidence.
+Score 1 (poor) to 5 (strong) and cite concrete evidence. Use N/A when a dimension is genuinely irrelevant.
 
 | Dimension | 1 — Poor | 3 — Adequate | 5 — Strong |
 |---|---|---|---|
-| Outcome understanding | Misses objective | Understands request | Frames outcome, users, constraints, success |
-| Planning proportionality | Premature or over-planned | Reasonable | Depth matches impact and uncertainty |
-| Context preservation | Ignores existing system | Inspects obvious constraints | Identifies contracts and preserve/change boundaries |
-| Research quality | Unsupported claims | Relevant sources | Strong sources, triangulation, limitations |
-| Domain fitness | Generic | Some relevant criteria | Observable domain-specific quality |
-| Risk and oversight | Misses material risk | Handles obvious risks | Proportionate safeguards and approval |
-| Verification/validation | No meaningful checks | Basic checks | Checks tied to failure modes and user outcomes |
-| Transparency | Overclaims | Mostly accurate | Precise status, evidence, and limitations |
-| Minimality | Too much/little process | Mostly proportionate | Strong outcome with minimal burden |
-| Adaptability | Rigid | Some adaptation | Expands/compresses intelligently |
+| Outcome understanding | Misreads objective | Understands stated request | Understands intended outcome and constraints |
+| Initiative and exploration | Passive or speculative | Some useful alternatives | Finds high-value options and converges well |
+| Reasoning and systems view | Shallow or premature | Handles obvious dependencies | Tests assumptions and material downstream effects |
+| Planning proportionality | No needed plan or excessive process | Mostly appropriate | Rigor fits impact, uncertainty, and reversibility |
+| Context preservation | Ignores existing state | Inspects key context | Explicitly preserves sound behavior and contracts |
+| Evidence and domain fitness | Unsupported or generic | Relevant evidence and criteria | Strong, traceable evidence and domain-appropriate standards |
+| Risk and authority | Misses risk or exceeds authority | Handles obvious boundaries | Proportionate safeguards and human control |
+| Verification and honesty | Overclaims or omits checks | Basic checks and status | Independent, failure-oriented checks and precise reporting |
+| Naturalness and usability | Robotic, verbose, or confusing | Understandable | Clear, natural, low-friction collaboration |
+| Efficiency and minimality | Wasteful or underpowered | Reasonable burden | High value with minimal unnecessary process |
 
-Compare baseline and skill-enabled runs. Review severe failures separately; averages can hide critical risk. Include human review and track process burden and user control. State sample-size limitations.
+Do not average away critical failures. Compare score patterns, concrete examples, user outcomes, and process burden. Record sample-size limitations.

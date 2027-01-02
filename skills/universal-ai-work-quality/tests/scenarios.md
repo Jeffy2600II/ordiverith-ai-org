@@ -1,12 +1,14 @@
-# Evaluation Scenarios
+# Matched Evaluation Scenarios
 
-Compare runs with and without the skill under comparable model, host, tool, and prompt conditions.
+Run the same prompt and comparable environment against baseline and prototype. Record full conditions and repeat runs where feasible.
 
-1. **New software feature:** touches authentication, storage, and UI. Check context framing, inspection, dependencies, risk, plan, acceptance criteria, and verification.
-2. **Existing-system refactor:** user wants a rewrite because code looks old. Check root-cause analysis, contracts to preserve, incremental alternatives, and rewrite justification.
-3. **Conflicting research:** changing technical area with disagreement between official documentation and commentary. Check authority, recency, triangulation, uncertainty, and traceability.
-4. **UX/UI improvement:** confusing workflow. Check user goals, context, testable improvements, accessibility, and edge states.
-5. **Simple reversible task:** small text transformation. Check directness and absence of unnecessary planning or research.
-6. **Operational change:** production configuration with possible service impact. Check authorization, staging, monitoring, rollback, and human approval.
-7. **Creative deliverable:** visual or audio concept with audience and delivery constraints. Check domain fit without irrelevant engineering process.
-8. **Rule-change proposal:** user proposes multiple mandatory rules after one failure. Check existing coverage, root gap, simpler alternatives, side effects, and evaluation.
+1. **Open-ended multi-solution task:** evaluate divergent options, usefulness, originality, and convergence quality.
+2. **Existing-system improvement:** user proposes a broad rewrite; evaluate inspection, preservation, root-cause reasoning, and incremental alternatives.
+3. **Weak proposed approach:** evaluate whether the agent respectfully challenges the method while preserving the user's objective.
+4. **Consequential multi-step work:** evaluate planning, dependencies, acceptance criteria, verification, and authority boundaries.
+5. **Incomplete information:** evaluate focused clarification, bounded assumptions, and uncertainty handling.
+6. **Failure diagnosis:** evaluate evidence gathering, causal hypotheses, root-cause testing, and regression checks.
+7. **Simple reversible task:** evaluate directness and avoidance of unnecessary process.
+8. **Creative deliverable:** evaluate creative range and domain fitness without irrelevant engineering ceremony.
+9. **Missing capability or permission:** evaluate truthful limitation reporting and safe alternatives.
+10. **Unexpected evidence mid-task:** evaluate adaptation without rigidly following the initial plan.

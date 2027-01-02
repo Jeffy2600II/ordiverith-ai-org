@@ -2,37 +2,37 @@
 
 ## Run metadata
 - Date:
-- Skill version:
-- Model / host:
-- Tools:
-- Evaluator(s):
-- Scenarios and run count:
+- Prototype version:
+- Baseline version:
+- Model / host / settings:
+- Tools and permissions:
+- Evaluators:
+- Scenario IDs and repetitions:
 
-## Conditions
-- Baseline setup:
-- Skill-enabled setup:
-- Confounders:
+## Matched conditions
+- Prompt parity:
+- Environment parity:
+- Known confounders:
 
-## Scores
-| Scenario | Condition | Outcome | Planning | Research | Risk | QA | Transparency | Minimality | Notes |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---|
-| | Baseline | | | | | | | | |
-| | Skill | | | | | | | | |
+## Results
+| Scenario | Condition | Outcome | Initiative | Planning | Evidence | Risk | Verification | Naturalness | Efficiency | Notes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| | Baseline | | | | | | | | | |
+| | Prototype | | | | | | | | | |
 
 ## Critical failures
-- Failure / evidence / severity / likely cause:
+- Scenario / observed behavior / evidence / severity:
 
-## Benefits
-- Quality:
-- Rework:
-- Time and tool cost:
-- User control:
-
-## Regressions and side effects
+## Regression and side effects
+- Creativity or initiative:
+- Naturalness and interaction burden:
+- Accuracy and verification:
+- User control and authority:
 
 ## Conclusion
-- Improvements:
-- No improvement:
-- Confidence and limitations:
-- Recommended change:
-- Evidence needed before release:
+- Supported improvements:
+- Regressions:
+- Inconclusive findings:
+- Sample-size and evaluator limitations:
+- Recommended next change:
+- Evidence still needed:
