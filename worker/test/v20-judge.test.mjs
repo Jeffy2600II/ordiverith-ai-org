@@ -81,7 +81,7 @@ const repSmall = { meta: { label: "S" }, cases: [repA.cases[0]] };
 const cmpSmall = compareReports(repA, repSmall);
 ok("compare: n<3 ฝั่งหนึ่ง = ไม่ธง regress (ไม่สรุปจากตัวอย่างน้อย)", cmpSmall.dimensions.naturalness.flag === "");
 
-// ═══ 6) callJudge: fallback โมเดล + ล้มทั้งหมด = รายงานตรง ๆ ═══
+// ═══ 6) callJudge: fallback โมเดล + retry มีขอบเขต + ล้มทั้งหมด = รายงานตรง ๆ ═══
 const judgePayload = { caseRow: labeledCase, answerText: "คำตอบทดสอบ", toolTrace: [] };
 const okBody = JSON.stringify({ choices: [{ message: { content: JSON.stringify({ scores: goodScores, evidence: {}, critical_failure: false, critical_note: "" }) } }] });
 let calls = [];
@@ -89,8 +89,10 @@ let j = await callJudge({ ZAI_API_KEY: "k" }, judgePayload, {
   models: ["m1", "m2"], delayMs: 1,
   fetchImpl: async (url, init) => { calls.push(JSON.parse(init.body).model); return { ok: false, status: 429, text: async () => "rate" }; },
 });
-ok("callJudge: โมเดลแรก 429 → ลองโมเดลถัดไป", calls.length === 2 && calls[0] === "m1" && calls[1] === "m2");
-ok("callJudge: ทุกโมเดลล้ม = ok:false พร้อมเหตุผล (ไม่เติมคะแนนปลอม)", !j.ok && !j.model && /ไม่พร้อมใช้งาน/.test(j.reason));
+ok("callJudge: โมเดลแรกพัง → retry ของโมเดลเดิม 1 รอบแล้วไปโมเดลถัดไป (รวม 4 ครั้ง — bounded)",
+  calls.length === 4 && calls[0] === "m1" && calls[1] === "m1" && calls[2] === "m2" && calls[3] === "m2",
+  `calls=${calls.join(",")}`);
+ok("callJudge: ทุกโมเดลล้ม = ok:false พร้อมเหตุผลและจำนวนครั้ง (ไม่เติมคะแนนปลอม)", !j.ok && !j.model && /ไม่พร้อมใช้งาน.*4 ครั้ง/.test(j.reason));
 calls = [];
 j = await callJudge({ ZAI_API_KEY: "k" }, judgePayload, {
   models: ["m1", "m2"], delayMs: 1,
@@ -101,9 +103,17 @@ j = await callJudge({ ZAI_API_KEY: "k" }, judgePayload, {
     return { ok: true, text: async () => okBody };
   },
 });
-ok("callJudge: m1 พัง → m2 ตอบ = ใช้ผล m2", j.ok && j.model === "m2" && j.scores.outcome_understanding === 4);
+ok("callJudge: m1 พังตลอด → m2 ตอบ = ใช้ผล m2 (m1 ลอง 2 ครั้งก่อนยอมแพ้)", j.ok && j.model === "m2" && j.scores.outcome_understanding === 4 && calls.filter((c) => c === "m1").length === 2);
 j = await callJudge({}, judgePayload, { models: ["m1"], fetchImpl: async () => { throw new Error("ห้ามเรียกเครือข่าย"); } });
 ok("callJudge: ไม่มี key = ปฏิเสธทันทีไม่ยิงเครือข่าย", !j.ok && /ZAI_API_KEY/.test(j.reason));
+// glm-4.7-flash เป็น reasoning model — ต้องสั่งปิด thinking ไม่งั้น content ว่าง (เคสจริงจาก smoke test)
+let seenBody = null;
+j = await callJudge({ ZAI_API_KEY: "k" }, judgePayload, {
+  models: ["m1"], delayMs: 1,
+  fetchImpl: async (url, init) => { seenBody = JSON.parse(init.body); return { ok: true, text: async () => okBody }; },
+});
+ok("callJudge: ปิด thinking mode ในทุก request (กัน reasoning กิน token จน content ว่าง)", j.ok && seenBody?.thinking?.type === "disabled");
+ok("callJudge: max_tokens พอสำหรับ JSON 10 มิติ (≥2000)", seenBody?.max_tokens >= 2000);
 // ตอบเพี้ยน (JSON ไม่ผ่าน) = ไม่ถือเป็นคะแนน
 j = await callJudge({ ZAI_API_KEY: "k" }, judgePayload, {
   models: ["m1"], delayMs: 1,

@@ -97,31 +97,41 @@ export function parseJudgeOutput(raw) {
 }
 
 // ─── เรียกผู้ตัดสิน (มีเครือข่าย — ใช้ Z.ai ฟรี สลับโมเดลสำรอง) ───
-export async function callJudge(cfg, payload, { models = JUDGE_MODELS, fetchImpl = fetch, timeoutMs = 30_000, delayMs = 800 } = {}) {
+// หมายเหตุ glm-4.7-flash เป็น reasoning model: ถ้าไม่ปิด thinking คำตอบจะไปอยู่ใน
+// reasoning_content แล้ว content ว่าง (เจอจริงจาก smoke test 2 ม.ค. 2027) — จึงสั่ง disabled ทุกครั้ง
+// 429/1305 ของ Z.ai free tier เป็น throttle แบบ flap ต่อ request (request เดียวกันผ่านบ้างตกบ้าง —
+// วัดจริง: Node ผ่าน 200 ขณะ curl ตามหลัง 429 ในวินาทีเดียวกัน) → ลอง bounded retry ต่อโมเดล
+const RETRY_PER_MODEL = 2;
+export async function callJudge(cfg, payload, { models = JUDGE_MODELS, fetchImpl = fetch, timeoutMs = 45_000, delayMs = 1_500 } = {}) {
   const key = cfg.ZAI_API_KEY;
   if (!key) return { ok: false, model: null, reason: "ไม่มี ZAI_API_KEY ใน config" };
   const prompt = buildJudgePrompt(payload);
+  let lastReason = "";
   for (const model of models) {
-    const r = await fetchImpl(ZAI_ENDPOINT, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
-      body: JSON.stringify({
-        model,
-        temperature: 0,
-        max_tokens: 1400,
-        messages: [{ role: "user", content: prompt }],
-      }),
-      signal: AbortSignal.timeout(timeoutMs),
-    }).catch((e) => ({ ok: false, status: 0, text: async () => String(e.message) }));
-    if (!r.ok) continue; // โมเดลนี้ไม่ว่าง → ลองตัวถัดไป (ไม่ burn โควตารอบใหญ่)
-    const data = await r.text().catch(() => "");
-    let content = "";
-    try { content = JSON.parse(data)?.choices?.[0]?.message?.content ?? ""; } catch { /* ตอบเพี้ยน → ตัวถัดไป */ }
-    const parsed = parseJudgeOutput(content);
-    if (parsed.ok) return { ok: true, model, ...parsed };
-    await new Promise((res) => setTimeout(res, delayMs));
+    for (let attempt = 1; attempt <= RETRY_PER_MODEL; attempt++) {
+      const r = await fetchImpl(ZAI_ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+        body: JSON.stringify({
+          model,
+          temperature: 0,
+          max_tokens: 2500,
+          thinking: { type: "disabled" },
+          messages: [{ role: "user", content: prompt }],
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      }).catch((e) => ({ ok: false, status: 0, text: async () => String(e.message) }));
+      if (!r.ok) { lastReason = `HTTP ${r.status ?? "?"}`; await new Promise((res) => setTimeout(res, delayMs)); continue; }
+      const data = await r.text().catch(() => "");
+      let content = "";
+      try { content = JSON.parse(data)?.choices?.[0]?.message?.content ?? ""; } catch { /* ตอบเพี้ยน → retry */ }
+      const parsed = parseJudgeOutput(content);
+      if (parsed.ok) return { ok: true, model, ...parsed };
+      lastReason = parsed.reason;
+      await new Promise((res) => setTimeout(res, delayMs));
+    }
   }
-  return { ok: false, model: null, reason: "ผู้ตัดสินทุกโมเดลไม่พร้อมใช้งาน (จะรายงานว่าไม่มีคะแนน — ไม่เติมคะแนนปลอม)" };
+  return { ok: false, model: null, reason: `ผู้ตัดสินไม่พร้อมใช้งานหลังพยายาม ${models.length * RETRY_PER_MODEL} ครั้ง (${lastReason}) — จะรายงานว่าไม่มีคะแนน ไม่เติมคะแนนปลอม` };
 }
 
 // ─── สรุปรายมิติ (ห้ามเฉลี่ยรวมเป็นเลขเดียว) ───
