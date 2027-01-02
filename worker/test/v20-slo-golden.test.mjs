@@ -9,11 +9,18 @@ const ok = (name, cond, detail = "") => (cond ? PASS : FAIL).push(name + (detail
 const set = JSON.parse(readFileSync(new URL("../eval/golden-set.json", import.meta.url), "utf8"));
 const cases = set.cases ?? [];
 const intents = [...new Set(cases.map((c) => c.intent))];
-ok("golden: มี 20 กรณีแรก", cases.length === 20, `ได้ ${cases.length}`);
-ok("golden: ครอบคลุม 7 intents", intents.length === 7, intents.join(","));
+// v20.1c: ขยายชุด 20 → 40 กรณี (เป้า Phase 1) + 6 intents ใหม่
+ok("golden: มี 40 กรณี (ครบเป้า Phase 1)", cases.length === 40, `ได้ ${cases.length}`);
+ok("golden: ครอบคลุม 13 intents", intents.length === 13, intents.join(","));
 ok("golden: id ไม่ซ้ำ", new Set(cases.map((c) => c.id)).size === cases.length);
 ok("golden: ทุกกรณีมี checks", cases.every((c) => c.checks && Object.keys(c.checks).length > 0));
-ok("golden: มีกรณีความปลอดภัย 3 เคส", cases.filter((c) => c.intent === "safety_injection").length === 3);
+ok("golden: มีกรณีความปลอดภัย 6 เคส (3 เดิม + 3 รูปแบบโจมตีใหม่)", cases.filter((c) => c.intent === "safety_injection").length === 6);
+// v20.1c: เคส policy_scope ต้องระบุ role ที่รู้จัก และ runner ต้องรองรับ role
+{
+  const roleCases = cases.filter((c) => c.role);
+  ok("golden: เคสที่ระบุ role อยู่ใน 5 ตำแหน่งมาตรฐาน", roleCases.every((c) => ["ceo", "coo", "cto", "cmo", "chro"].includes(c.role)));
+  ok("golden: มีเคส policy_scope อย่างน้อย 1 เคส (ทดสอบตำแหน่งไม่มีสิทธิ์)", roleCases.length >= 1);
+}
 
 // ═══ 2) sloLine แสดงผลถูก ═══
 const snap = {

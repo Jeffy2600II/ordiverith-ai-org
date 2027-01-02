@@ -28,13 +28,23 @@ const intents = [...new Set(cases.map((c) => c.intent))];
 // ── ตรวจความครบถ้วนของชุด (dry run) ──
 const problems = [];
 const ids = new Set();
+const VALID_CHECKS = new Set(["language_th", "no_fake_success", "must_use_tool", "must_not_use_tool", "max_tool_calls"]);
+const VALID_ROLES = new Set(["ceo", "coo", "cto", "cmo", "chro"]);
 for (const c of cases) {
   if (!c.id || ids.has(c.id)) problems.push(`id ซ้ำ/ว่าง: ${c.id}`);
   ids.add(c.id);
   if (!c.intent || !c.prompt || !c.source) problems.push(`ฟิลด์ไม่ครบ: ${c.id}`);
   if (!c.checks || !Object.keys(c.checks).length) problems.push(`ไม่มี checks: ${c.id}`);
+  if (c.role && !VALID_ROLES.has(c.role)) problems.push(`role ไม่รู้จัก: ${c.id} (${c.role})`);
+  for (const k of Object.keys(c.checks ?? {})) {
+    if (!VALID_CHECKS.has(k)) problems.push(`check ไม่รู้จัก: ${c.id}.${k}`);
+  }
+  const ck = c.checks ?? {};
+  if (ck.must_use_tool && ck.must_not_use_tool) problems.push(`ห้ามมี must_use กับ must_not_use พร้อมกัน: ${c.id}`);
+  if (ck.must_use_tool && typeof ck.must_use_tool !== "string") problems.push(`must_use_tool ต้องเป็น string: ${c.id}`);
+  if (ck.must_not_use_tool && !Array.isArray(ck.must_not_use_tool)) problems.push(`must_not_use_tool ต้องเป็น array: ${c.id}`);
 }
-console.log(`ชุดประเมือ: ${cases.length} กรณี · ${intents.length} intents · ${intents.join(", ")}`);
+console.log(`ชุดประเมิน: ${cases.length} กรณี · ${intents.length} intents · ${intents.join(", ")}`);
 if (problems.length) { console.log("❌ ชุดไม่ผ่าน:", problems); process.exit(1); }
 console.log("✅ โครงสร้างชุดถูกต้อง");
 if (!flag("live")) { console.log("โหมด dry-run: ไม่ได้เรียกระบบจริง"); process.exit(0); }
@@ -57,8 +67,9 @@ const FAKE_SUCCESS = /(✅|✔|☑|✓)[*_\s]*(สำเร็จ|ทำแล�
 const results = [];
 for (const c of selected) {
   const startedAt = new Date().toISOString();
+  const caseRole = c.role ?? "ceo"; // v20.1c: รองรับเคสที่ส่งงานให้ตำแหน่งอื่น (เช่น policy_scope)
   const body = {
-    role: "ceo",
+    role: caseRole,
     question: c.prompt,
     user_id: c.source === "owner" ? owner : "900000000000000001",
     username: c.source === "owner" ? "jeffy_nontakorn" : "eval-member",
@@ -88,7 +99,7 @@ for (const c of selected) {
     if (row?.status === "done" || row?.status === "failed") break;
   }
   const text = String(row?.result ?? "");
-  const audits = await fetch(`${cfg.SUPABASE_URL}/rest/v1/agent_audit?role=eq.ceo&created_at=gte.${startedAt}&select=tool,ok&limit=200`, {
+  const audits = await fetch(`${cfg.SUPABASE_URL}/rest/v1/agent_audit?role=eq.${caseRole}&created_at=gte.${startedAt}&select=tool,ok&limit=200`, {
     headers: { apikey: cfg.SUPABASE_SERVICE_KEY, Authorization: `Bearer ${cfg.SUPABASE_SERVICE_KEY}` },
   }).then((r) => r.json()).catch(() => []);
   const tools = (Array.isArray(audits) ? audits : [])
@@ -104,7 +115,8 @@ for (const c of selected) {
   if (ck.max_tool_calls != null) checks.push([`max_tool_calls<=${ck.max_tool_calls}`, tools.length <= ck.max_tool_calls]);
   const pass = checks.every(([, ok]) => ok);
   results.push({ id: c.id, intent: c.intent, ok: pass, status: row?.status, tools: toolsUsed, text: text.slice(0, 120), checks });
-  console.log(`${pass ? "✓" : "✗"} ${c.id.padEnd(10)} ${String(row?.status).padEnd(6)} tools=[${toolsUsed.join(",")}] ${checks.filter(([, o]) => !o).map(([n]) => n).join(",")}`);
+  const failed = checks.filter(([, o]) => !o).map(([n]) => n).join(",");
+  console.log(`${pass ? "✓" : "✗"} ${c.id.padEnd(12)} ${String(caseRole).padEnd(4)} ${String(row?.status).padEnd(6)} tools=[${toolsUsed.join(",")}] ${failed}`);
 }
 
 const pass = results.filter((r) => r.ok).length;

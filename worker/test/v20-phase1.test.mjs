@@ -39,6 +39,34 @@ ok("validate: value ยาวเกิน = แจ้งให้ย่อ", !v.
 // ═══ 3) scope ═══
 ok("scope: cto ใช้ discord:channels:write ได้", scopeAllows("cto", "discord:channels:write"));
 ok("scope: ทุก role อ่าน guild ได้", ["ceo", "coo", "cto", "cmo", "chro"].every((r) => scopeAllows(r, "discord:guild:read")));
+// v20.1c: bug จริง — CMO โพสต์ข้อความ/สร้างช่องถูก policy บล็อกทั้งที่ tool.roles ให้ (scope เดิมไม่มี cmo)
+ok("scope: cmo โพสต์ข้อความได้ (แก้ bug v20.1)", scopeAllows("cmo", "discord:messages:write"));
+ok("scope: cmo สร้างช่องได้ (แก้ bug v20.1)", scopeAllows("cmo", "discord:channels:write"));
+ok("scope: chro ตั้งสิทธิ์ช่องได้", scopeAllows("chro", "discord:permissions:write"));
+ok("scope: cmo ตั้งสิทธิ์ช่องไม่ได้ (ตาม tool.roles ของ set_permissions)", !scopeAllows("cmo", "discord:permissions:write"));
+
+// ═══ 3b) invariant: policy scope ต้องไม่เข้มกว่า tool.roles (ทุกเครื่องมือที่มีสัญญา) ═══
+// อ่าน tool.roles จาก tools.js แล้วเทียบว่า role ที่ tool อนุญาตทุกตัวต้องผ่าน scopeAllows ด้วย
+// (กัน class ของ bug ที่สองชั้นสิทธิ์ขัดกัน — policy บล็อกสิ่งที่ tool อนุญาต)
+{
+  const src = readFileSync(new URL("../src/tools/tools.js", import.meta.url), "utf8");
+  const ALL = ["ceo", "coo", "cto", "cmo", "chro"];
+  const toolRoles = {};
+  for (const m of src.matchAll(/^  (\w+): \{\s*\n\s+risk: "[^"]+", roles: (ROLES|\[[^\]]*\])/gm)) {
+    const [, name, rolesExpr] = m;
+    toolRoles[name] = rolesExpr === "ROLES" ? ALL : [...rolesExpr.matchAll(/"(.*?)"/g)].map((x) => x[1]);
+  }
+  const mismatches = [];
+  for (const [name, c] of Object.entries(TOOL_CONTRACTS)) {
+    const roles = toolRoles[name];
+    if (!roles) continue; // เครื่องมือไม่อยู่ใน tools.js (เช่น อยู่ไฟล์อื่น) — ข้าม
+    for (const r of roles) {
+      if (!scopeAllows(r, c.requiredScope)) mismatches.push(`${name}: ${r} ผ่าน tool.roles แต่ policy scope ${c.requiredScope} บล็อก`);
+    }
+  }
+  ok("invariant: policy ไม่เข้มกว่า tool.roles (ทุก contract × ทุก role)", mismatches.length === 0, mismatches.slice(0, 3).join(" · "));
+  ok("invariant: อ่าน tool.roles ได้อย่างน้อย 16 เครื่องมือ (regex ยังตรงโครงสร้าง)", Object.keys(toolRoles).length >= 16, `ได้ ${Object.keys(toolRoles).length}`);
+}
 
 // ═══ 4) policy: idempotency guard (ใช้ mock fetch) ═══
 {

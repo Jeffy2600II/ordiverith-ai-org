@@ -29,7 +29,8 @@ export interface ToolContract {
 export const TOOL_CONTRACTS: Record<string, ToolContract> = {
   discord_send_message: {
     version: "1",
-    requiredScope: "discord:channels:write",
+    // v20.1c: scope แยกเป็น messages:write (ทุกตำแหน่ง) — เดิมชาร์ channels:write ทำให้ CMO โพสต์ไม่ได้ (tool.roles ให้แต่ policy บล็อก)
+    requiredScope: "discord:messages:write",
     idempotency: "none", // การพิมพ์ซ้ำไม่อันตราย + มีกันโพสต์ซ้ำในช่องผู้ใช้อยู่แล้ว
     args: {
       channel: { required: true, minLen: 1, maxLen: 100, label: "ช่องปลายทาง (id หรือชื่อ)" },
@@ -59,7 +60,8 @@ export const TOOL_CONTRACTS: Record<string, ToolContract> = {
   },
   discord_set_permissions: {
     version: "1",
-    requiredScope: "discord:channels:write",
+    // v20.1c: scope แยกเป็น permissions:write — สิทธิ์ช่องเป็นความสามารถต่างจากการสร้าง/แก้ช่อง (CEO/CHRO จัดการพนักงาน, CMO ไม่ต้องมี)
+    requiredScope: "discord:permissions:write",
     idempotency: "natural", // ตั้งค่าชุดเดิมซ้ำ = ผลเดิม
     args: {
       channel: { required: true, minLen: 1, maxLen: 100, label: "ช่องเป้าหมาย (id หรือชื่อ)" },
@@ -222,10 +224,18 @@ export function validateToolArgs(name: string, args: unknown): ValidationResult 
   return { ok: errors.length === 0, errors };
 }
 
-/** scope ที่ role หนึ่งได้รับ (แผนที่ scope → roles ที่มีสิทธิ์) */
+/** scope ที่ role หนึ่งได้รับ (แผนที่ scope → roles ที่มีสิทธิ์)
+ *  v20.1c: หลักการ — policy scope ต้อง "ไม่เข้มกว่า" tool.roles ของเครื่องมือที่อ้าง scope นั้น
+ *  (แก้ bug จริง: เดิม discord_send_message ชาร์ scope channels:write ที่ไม่มี cmo
+ *   ทำให้ CMO โพสต์ข้อความไม่ได้ตั้งแต่ v20.1 แม้ tool.roles จะอนุญาตทุกตำแหน่ง) */
 const SCOPE_ROLES: Record<string, string[]> = {
   "discord:channels:read": ["ceo", "coo", "cto", "cmo", "chro"],
-  "discord:channels:write": ["ceo", "coo", "cto", "chro"],
+  // สร้าง/แก้ช่อง: tool.roles ของ create=[ceo,coo,cto,cmo] edit=[ceo,coo,cto] → scope = ยูเนียน
+  "discord:channels:write": ["ceo", "coo", "cto", "cmo"],
+  // ตั้งสิทธิ์ช่อง: tool.roles ของ set_permissions=[ceo,coo,cto,chro]
+  "discord:permissions:write": ["ceo", "coo", "cto", "chro"],
+  // โพสต์ข้อความ: tool.roles = ทุกตำแหน่ง
+  "discord:messages:write": ["ceo", "coo", "cto", "cmo", "chro"],
   "discord:guild:read": ["ceo", "coo", "cto", "cmo", "chro"],
   "discord:members:dm": ["ceo", "coo", "cto", "cmo", "chro"],
   "discord:api:general": ["ceo", "coo", "cto", "cmo", "chro"],
