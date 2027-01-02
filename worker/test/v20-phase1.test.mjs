@@ -68,6 +68,53 @@ ok("scope: cmo ตั้งสิทธิ์ช่องไม่ได้ (ต
   ok("invariant: อ่าน tool.roles ได้อย่างน้อย 16 เครื่องมือ (regex ยังตรงโครงสร้าง)", Object.keys(toolRoles).length >= 16, `ได้ ${Object.keys(toolRoles).length}`);
 }
 
+// ═══ 3c) invariant: ชื่อ argument ของ contract ต้องตรง tool schema / needArg ═══
+// บทเรียนจากเคสจริง (2 ม.ค. 2027): contract ของ memory_search ประกาศ "q" แต่ schema ที่โมเดลเห็น
+// และ needArg ของ run() ใช้ "query" — โมเดลส่งถูกตาม schema ก็โดน contract ปฏิเสธทุกครั้ง
+// จน breaker ปิดเครื่องมือ (ตรวจพบจาก /internal/slo: memory_search ล้ม 8/8) — invariant นี้กัน class
+// ของ bug "ชื่อ field เพี้ยนระหว่างสองฝั่ง" กลับมา
+{
+  const src = readFileSync(new URL("../src/tools/tools.js", import.meta.url), "utf8");
+  // ตัดเนื้อ string ทิ้งก่อน parse (description มี {} ในตัว เช่น "{id}" ทำให้ regex flat-block พลาด)
+  const stripped = src.replace(/"(?:[^"\\]|\\.)*"/g, '""');
+  // แยกบล็อกของแต่ละเครื่องมือ (key: { ... } ที่ indent 2 space ใน TOOLS)
+  const toolBlocks = {};
+  {
+    const lines = stripped.split("\n");
+    let cur = null, depth = 0, buf = [];
+    for (const ln of lines) {
+      const m = ln.match(/^  (\w+): \{$/);
+      if (depth === 0 && m) { cur = m[1]; buf = []; depth = 1; continue; }
+      if (cur) {
+        buf.push(ln);
+        depth += (ln.match(/\{/g) || []).length - (ln.match(/\}/g) || []).length;
+        if (depth === 0) { toolBlocks[cur] = buf.join("\n"); cur = null; }
+      }
+    }
+  }
+  const argProblems = [];
+  let checkedTools = 0;
+  for (const [name, c] of Object.entries(TOOL_CONTRACTS)) {
+    const block = toolBlocks[name];
+    if (!block) continue; // เครื่องมืออยู่ไฟล์อื่น — ไม่ตรวจฝั่งนี้
+    checkedTools++;
+    const argsMatch = block.match(/\n\s*args: \{([^{}]*)\}/); // flat block (หลังตัด string แล้วไม่มี brace ซ้อน)
+    const schemaKeys = new Set(argsMatch ? [...argsMatch[1].matchAll(/(\w+)\s*:/g)].map((x) => x[1]) : []);
+    const needKeys = new Set([...block.matchAll(/needArg\(a, "(\w+)"\)/g)].map((x) => x[1]));
+    const contractKeys = Object.keys(c.args);
+    const requiredKeys = contractKeys.filter((k) => c.args[k].required);
+    const known = (k) => schemaKeys.has(k) || needKeys.has(k);
+    for (const k of requiredKeys) if (!known(k)) argProblems.push(`${name}: contract required "${k}" แต่ schema/needArg ไม่มีชื่อนี้`);
+    for (const k of needKeys) if (!contractKeys.includes(k)) argProblems.push(`${name}: run() needArg "${k}" แต่ contract ไม่มี field นี้`);
+    for (const k of contractKeys) if (!known(k)) argProblems.push(`${name}: contract มี "${k}" แต่ schema ไม่ประกาศให้โมเดลเห็น`);
+  }
+  ok("invariant: ชื่อ arg ของ contract ตรง schema/needArg ทุกตัว (กัน bug แบบ memory_search q/query)", argProblems.length === 0, argProblems.slice(0, 3).join(" · "));
+  ok("invariant: ตรวจฝั่ง tools.js ได้อย่างน้อย 14 เครื่องมือที่มีสัญญา (regex ยังตรงโครงสร้าง)", checkedTools >= 14, `ได้ ${checkedTools}`);
+  // regression เคสจริง: โมเดลส่ง query ตาม schema ต้องผ่าน contract
+  const vms = validateToolArgs("memory_search", { query: "สุขภาพ" });
+  ok("regression: memory_search รับ query (ตาม schema ที่โมเดลเห็น) ผ่าน contract", vms.ok, vms.errors.join(" · "));
+}
+
 // ═══ 4) policy: idempotency guard (ใช้ mock fetch) ═══
 {
   const cfgStore = {};

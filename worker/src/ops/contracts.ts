@@ -93,9 +93,11 @@ export const TOOL_CONTRACTS: Record<string, ToolContract> = {
   },
   memory_search: {
     version: "1",
+    // v20.3c: arg ชื่อ "query" ให้ตรง schema ที่โมเดลเห็น + needArg ของ run() (เดิมเขียน "q"
+    // ทำให้โมเดลส่ง query ถูกตาม schema แต่โดน contract ปฏิเสธทุกครั้ง จน breaker ปิดเครื่องมือ — เคสจริง 2 ม.ค. 2027)
     requiredScope: "memory:read",
     idempotency: "natural",
-    args: { q: { required: true, minLen: 1, maxLen: 200, label: "คำค้น" } },
+    args: { query: { required: true, minLen: 1, maxLen: 200, label: "คำค้น" } },
   },
   delegate: {
     version: "1",
