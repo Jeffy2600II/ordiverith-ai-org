@@ -3,3 +3,6 @@ node_modules/
 .env
 *.log
 .wrangler/
+
+# v20 Phase 3: รายงาน eval เก็บ local เท่านั้น (มี snapshot คำตอบจริง — ไม่ commit)
+worker/eval/reports/
