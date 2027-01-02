@@ -194,7 +194,9 @@ export function validateToolArgs(name: string, args: unknown): ValidationResult 
   for (const [k, spec] of Object.entries(c.args)) {
     const v = a[k];
     const label = spec.label ?? k;
-    const has = v !== undefined && v !== null && v !== "";
+    // v20.1b: ถือว่า string ที่มีแต่ช่องว่าง = ไม่มีค่า (เคสจริง: content=" " ลอดไป Discord แล้วโดน 400)
+    const isBlank = typeof v === "string" && v.trim() === "";
+    const has = v !== undefined && v !== null && v !== "" && !isBlank;
     if (spec.required && !has) {
       errors.push(`ขาด argument "${k}" (${label}) — ใส่ให้ครบก่อนเรียกใหม่`);
       continue;
@@ -209,10 +211,11 @@ export function validateToolArgs(name: string, args: unknown): ValidationResult 
       continue;
     }
     const s = typeof v === "string" ? v : Array.isArray(v) ? JSON.stringify(v) : String(v);
-    if (spec.minLen && s.length < spec.minLen) {
+    const eff = typeof v === "string" ? v.trim() : s; // วัดความยาวจากค่าหลังตัดช่องว่าง
+    if (spec.minLen && eff.length < spec.minLen) {
       errors.push(`"${k}" (${label}) สั้นเกินไป — ต้องยาวอย่างน้อย ${spec.minLen} ตัวอักษร (ตอนนี้ ${s.length})`);
     }
-    if (spec.maxLen && s.length > spec.maxLen) {
+    if (spec.maxLen && s.length > spec.maxLen) { // วัด maxLen จากค่าดิบ (ส่งต่อจริง)
       errors.push(`"${k}" (${label}) ยาวเกิน ${spec.maxLen} ตัวอักษร (ตอนนี้ ${s.length}) — ย่อให้เหลือใจความสำคัญ`);
     }
   }

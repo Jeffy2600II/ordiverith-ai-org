@@ -29,3 +29,4 @@
 - **แยกประเภทความล้มเหลวของโมเดล (model-health.ts):** จำแนกเป็น capability / quota / auth / transient จาก status+ข้อความจริง แล้ว persist ต่อ (provider, model) ใน `agent_config.model_health_v1` — capability → ข้ามโมเดลถาวรข้าม isolate (แก้เคส llama-3.3-70b 5006 ที่เคยถูกลองใหม่ทุกวัน), auth → พัก 6 ชม. ไม่ retry เปล่า (รอเปลี่ยน key), quota → ใช้เวลารีเซ็ตจริงเดิม + จดประเภท
 - **SLO เพิ่มมิติ:** `/internal/slo` และ `/status` แสดงสาเหตุหลักของความล้มเหลว (เช่น "โมเดลล้ม 36% (สาเหตุหลัก: quota 429)") และจำนวนโมเดลที่ถูกข้ามถาวร
 - **ทดสอบ:** เพิ่ม `v20-phase1.test.mjs` (40 ข้อ รวม behavior จริงของ guard + model-health ผ่าน mock) · รวม 21 ชุดผ่านครบ · typecheck ผ่าน
+- **v20.1b:** ถือว่า string ที่มีแต่ช่องว่าง = ไม่มีค่า (เคสจริงบน production: `content=" "` ลอด validation ไปโดน Discord 400) + วัด minLen จากค่าหลังตัดช่องว่าง

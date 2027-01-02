@@ -27,6 +27,8 @@ v = validateToolArgs("propose_initiative", { title: "x", objective: "สั้�
 ok("validate: title/objective สั้นเกิน = แจ้งความยาวขั้นต่ำ", !v.ok && /title/.test(v.errors.join(" ")) && /objective/.test(v.errors.join(" ")));
 v = validateToolArgs("discord_create_channel", { name: "test-room" });
 ok("validate: discord_create_channel ผ่าน", v.ok);
+v = validateToolArgs("discord_send_message", { channel: "ai-staff", content: "   " });
+ok("validate: content ช่องว่างล้วน = ไม่ผ่าน (เคสจริง Discord 400)", !v.ok && /ขาด argument "content"/.test(v.errors.join(" ")));
 v = validateToolArgs("memory_search", {});
 ok("validate: memory_search ขาด q = แจ้ง", !v.ok && /q/.test(v.errors.join(" ")));
 v = validateToolArgs("unknown_tool_x", { anything: 1 });
