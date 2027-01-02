@@ -75,6 +75,16 @@ ok("index: scheduler-peek ใช้ computeNextWake", idx.includes("computeNextW
 ok("index: เลิกจำกัด nextTaskAt ที่ now+60s", !idx.includes("Date.now() + 60e3"));
 ok("clock: DO MAX_GAP 6 ชม. (เดิม 15 นาที = 96 ครั้ง/วัน)", clock.includes("6 * 3600e3"));
 ok("wrangler: cron เหลือรายชั่วโมง", wrangler.includes('crons = ["0 * * * *"]'));
+// v20.1c: dispatch งานต้องมา "ก่อน" งานหนักอื่นของ tick — เดิมอยู่ท้ายสุดแล้วโดนอด
+// (หลักฐานจริง: DO tick 09:46 กับ cron 10:00 สร้างแผนได้แต่ไม่มีงานถูก dispatch เลย)
+{
+  const tickBody = auto.slice(auto.indexOf("async function tick"));
+  const dispatchPos = tickBody.indexOf("dispatchOpenTasks(env)");
+  const plannerPos = tickBody.indexOf("ensureDailyPlan(env, time)");
+  const heartbeatPos = tickBody.indexOf("heartbeat(env, time)");
+  ok("autonomy: dispatch งานเข้าคิวเป็นขั้นแรกของ tick (ก่อน planner/heartbeat)", dispatchPos >= 0 && dispatchPos < plannerPos && dispatchPos < heartbeatPos);
+  ok("autonomy: dispatchOpenTasks ส่ง task.run เข้า TASK_EVENTS (เส้นทาง v19.2)", auto.includes('env.TASK_EVENTS.send({ type: "task.run", id: task.id })'));
+}
 ok("autonomy: สร้างแผนวันละครั้ง (v19.2: ทุก tick เมื่อยังไม่มีแผน — กันซ้ำใน ensureDailyPlan)", auto.includes("ensureDailyPlan"));
 ok("autonomy: ทำงานตามแผนหลังประมวลงาน open", auto.includes("runDuePlanSessions"));
 ok("autonomy: โหมด plan ลดรอบตรวจเดิมเหลือรายสัปดาห์", auto.includes('cfgNow.autonomy_mode === "plan"') && auto.includes('["weekly_plan", "weekly_review", "weekly_learning", "daily"]'));

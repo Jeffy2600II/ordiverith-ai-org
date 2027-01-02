@@ -37,49 +37,11 @@ import { describeAction } from "../safety/gate-output.js";
 import { pushStaleInitiatives } from "./initiatives.js";
 import { REMIND_AFTER_HOURS } from "../safety/approvals.js";
 
-async function tick(env, now = Date.now()) {
-  if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_KEY) return;
-  const time = new Date(now);
-  const cfg = await getConfig(env, true).catch((err) => (console.error("config failed:", err.message), null));
-  if (!cfg) return;
-
-  // v16 (P1-1): ส่ง digest แจ้งเตือนที่ค้างคิว — v18: cron เหลือรายชั่วโมง (นาทีที่ 0) จึงเปิดหน้าต่างต้นชั่วโมง
-  //   ใส่ต้นรอบแบบไม่ block งานอื่น — digest ค้างเกิน 30 นาทีถึงส่งจริง (คุมใน flushDigest อีกชั้น)
-  if (time.getUTCMinutes() <= 1) {
-    await flushDigest(env).catch((err) => console.error("flushDigest failed:", err.message));
-  }
-
-  // รีเฟรชรายชื่อโมเดล Groq วันละครั้ง
-  if (!cfg.groq_models_at || Date.now() - Date.parse(cfg.groq_models_at) > 24 * 36e5) {
-    await setConfig(env, "groq_models_at", new Date().toISOString());
-    await refreshGroqModels(env).catch((err) => console.error("refresh groq models failed:", err.message));
-  }
-
-  // ปลุกเซิร์ฟเวอร์ gateway บน Render ทุก tick (free tier หลับเมื่อไม่มี traffic 15 นาที)
-  if (env.GATEWAY_URL) {
-    await fetch(env.GATEWAY_URL + "/healthz", { signal: AbortSignal.timeout(4000) }).catch(() => {});
-  }
-
-  // setup ครั้งแรก
-  if (env.DISCORD_BOT_TOKEN && !cfg.setup_done) {
-    if (!cfg.setup_error || time.getUTCMinutes() % 5 === 0) {
-      await setup(env, cfg).catch((err) => console.error("setup failed:", err.message));
-    }
-  }
-
-  await remindPending(env).catch((err) => console.error("pending reminder failed:", err.message));
-  await heartbeat(env, time).catch((err) => console.error("heartbeat failed:", err.message));
-  await researchTick(env, time).catch((err) => console.error("research failed:", err.message));
-  // v7: บริษัทไม่รองาน — โครงการ active ที่หยุดนิ่งเกิน 3 วัน ระบบเตือนเจ้าของเอง
-  await pushStaleInitiatives(env).catch((err) => console.error("stale initiative push failed:", err.message));
-
-  // v18/v19.2 Self-Planning: สร้างแผนวันนี้เมื่อยังไม่มี (เดิมเฉพาะต้นชั่วโมง 01:00 UTC —
-  //   เปิดระบบกลางวัน = ไม่มีแผนทั้งวัน) · ensureDailyPlan กันซ้ำเอง + มีด่าน grounding
-  try {
-    const { ensureDailyPlan } = await import("./planner.js");
-    await ensureDailyPlan(env, time).catch((err) => console.error("plan create failed:", err.message));
-  } catch { /* planner โหลดไม่ได้ = ข้าม */ }
-
+// ───────── v20.1c: dispatch งาน open เข้าคิว (แยกเป็นฟังก์ชันแรกของ tick) ─────────
+// หลักการ: ขั้นตอนนี้เบา (query ไม่กี่รอบ + queue send) แต่เป็น "หัวใจ" ของระบบ —
+// งานทุกชิ้นต้องผ่านที่นี่ก่อนถึงมือ consumer · เดิมอยู่ท้าย tick ทำให้ถูกอดเมื่อ
+// งานหนักก่อนหน้า (planner/heartbeat) กินงบ waitUntil จนหมด (เคสจริง 2 ม.ค. #445)
+async function dispatchOpenTasks(env) {
   // ประมวลผลงาน open (เรียง owner ก่อน — ตอบคนจริงให้เร็วที่สุด)
   // v6: งาน source='meeting' = ที่ประชุมลงมติ (ถามความเห็น 5 ตำแหน่ง) — แยกเส้นทางจากงานสนทนา
   // v7: งาน source='initiative' = งานย่อยจากโครงการที่ kick-off แล้ว (ไหลผ่านเส้นทางเดิม)
@@ -161,6 +123,58 @@ async function tick(env, now = Date.now()) {
       await processTask(env, task.id, { budgetMs: 6e4 });
     }
   }
+}
+
+async function tick(env, now = Date.now()) {
+  if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_KEY) return;
+  const time = new Date(now);
+  const cfg = await getConfig(env, true).catch((err) => (console.error("config failed:", err.message), null));
+  if (!cfg) return;
+
+  // v20.1c (แก้ root cause งานค้างทั้งระบบ): ส่งงานเข้าคิว "เป็นอย่างแรก" ของ tick
+  //   เดิมขั้น dispatch อยู่ท้ายสุด หลัง planner/heartbeat/research ที่กินงบ ~30 วิ
+  //   ของ ctx.waitUntil จนถูกฆ่าก่อนถึง dispatch (หลักฐานจริง 2 ม.ค.: DO tick 09:46 และ
+  //   cron 10:00 สร้างแผนได้แต่ไม่มีงานถูก dispatch เลย — งาน owner #445 ค้าง 30+ นาที
+  //   และคิวสะสม 20 งาน) dispatch เป็นงาน I/O เบา (query + queue send ~2-3 วิ) จึงต้องมาก่อน
+  await dispatchOpenTasks(env).catch((err) => console.error("dispatch failed:", err.message));
+
+  // v16 (P1-1): ส่ง digest แจ้งเตือนที่ค้างคิว — v18: cron เหลือรายชั่วโมง (นาทีที่ 0) จึงเปิดหน้าต่างต้นชั่วโมง
+  //   ใส่ต้นรอบแบบไม่ block งานอื่น — digest ค้างเกิน 30 นาทีถึงส่งจริง (คุมใน flushDigest อีกชั้น)
+  if (time.getUTCMinutes() <= 1) {
+    await flushDigest(env).catch((err) => console.error("flushDigest failed:", err.message));
+  }
+
+  // รีเฟรชรายชื่อโมเดล Groq วันละครั้ง
+  if (!cfg.groq_models_at || Date.now() - Date.parse(cfg.groq_models_at) > 24 * 36e5) {
+    await setConfig(env, "groq_models_at", new Date().toISOString());
+    await refreshGroqModels(env).catch((err) => console.error("refresh groq models failed:", err.message));
+  }
+
+  // ปลุกเซิร์ฟเวอร์ gateway บน Render ทุก tick (free tier หลับเมื่อไม่มี traffic 15 นาที)
+  if (env.GATEWAY_URL) {
+    await fetch(env.GATEWAY_URL + "/healthz", { signal: AbortSignal.timeout(4000) }).catch(() => {});
+  }
+
+  // setup ครั้งแรก
+  if (env.DISCORD_BOT_TOKEN && !cfg.setup_done) {
+    if (!cfg.setup_error || time.getUTCMinutes() % 5 === 0) {
+      await setup(env, cfg).catch((err) => console.error("setup failed:", err.message));
+    }
+  }
+
+  await remindPending(env).catch((err) => console.error("pending reminder failed:", err.message));
+  await heartbeat(env, time).catch((err) => console.error("heartbeat failed:", err.message));
+  await researchTick(env, time).catch((err) => console.error("research failed:", err.message));
+  // v7: บริษัทไม่รองาน — โครงการ active ที่หยุดนิ่งเกิน 3 วัน ระบบเตือนเจ้าของเอง
+  await pushStaleInitiatives(env).catch((err) => console.error("stale initiative push failed:", err.message));
+
+  // v18/v19.2 Self-Planning: สร้างแผนวันนี้เมื่อยังไม่มี (เดิมเฉพาะต้นชั่วโมง 01:00 UTC —
+  //   เปิดระบบกลางวัน = ไม่มีแผนทั้งวัน) · ensureDailyPlan กันซ้ำเอง + มีด่าน grounding
+  //   (v20.1c: อยู่หลัง dispatch แล้ว — แผนที่สร้างรอบนี้จะถูกเลือกรอบปลุกถัดไป)
+  try {
+    const { ensureDailyPlan } = await import("./planner.js");
+    await ensureDailyPlan(env, time).catch((err) => console.error("plan create failed:", err.message));
+  } catch { /* planner โหลดไม่ได้ = ข้าม */ }
 
   // v18: ทำงานตามแผนวันนี้ (โหมด plan เท่านั้น — WIP=1 ต่อรอบ)
   try {
