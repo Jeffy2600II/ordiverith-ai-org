@@ -17,8 +17,15 @@ ok("งานอัตโนมัติเกินเวลา → เลื�
   computeNextWake({ tasks: [{ source: "hb", not_before: "2026-12-28T11:00:00Z" }], nowMs: NOW }) === new Date(NOW + AUTO_MIN_GAP_MS).toISOString());
 ok("งานผู้ใช้ที่ยังไม่ถึงเวลา → ปลุกเมื่อถึงเวลาจริง",
   computeNextWake({ tasks: [{ source: "member", not_before: "2026-12-28T13:30:00Z" }], nowMs: NOW }) === "2026-12-28T13:30:00.000Z");
-ok("งานที่ถูกล็อกอยู่ → ไม่นับ (ไม่แย่งงานกัน)",
-  computeNextWake({ tasks: [{ source: "owner", not_before: "2026-12-28T11:00:00Z", locked_until: "2026-12-28T12:05:00Z" }], nowMs: NOW }) === null);
+ok("งานที่ถูกล็อกอยู่ → ปลุกที่จุด lock หมดอายุ +5 วิ (v20.1c แก้งานค้าง #445: isolate ตายกลางทางต้องมีใครมาเก็บ)",
+  computeNextWake({ tasks: [{ source: "owner", not_before: "2026-12-28T11:00:00Z", locked_until: "2026-12-28T12:05:00Z" }], nowMs: NOW }) === "2026-12-28T12:05:05.000Z");
+ok("งานที่ lock หมดอายุไปแล้ว → ถือว่าว่าง ปลุกทันทีตามเส้นทางปกติ",
+  computeNextWake({ tasks: [{ source: "owner", not_before: "2026-12-28T11:00:00Z", locked_until: "2026-12-28T11:59:00Z" }], nowMs: NOW }) === new Date(NOW).toISOString());
+ok("งาน lock ยังไม่หมด + งานผู้ใช้ค้างอยู่ → เลือกเวลาที่เร็วกว่า",
+  computeNextWake({ tasks: [
+    { source: "owner", not_before: "2026-12-28T12:02:00Z", locked_until: null },
+    { source: "owner", not_before: "2026-12-28T11:00:00Z", locked_until: "2026-12-28T12:05:00Z" },
+  ], nowMs: NOW }) === "2026-12-28T12:02:00.000Z");
 ok("แผนงาน slot อนาคต → ปลุกตาม slot",
   computeNextWake({ tasks: [], plans: [{ slot_time: "14:00" }], nowMs: NOW }) === "2026-12-28T14:00:00.000Z");
 ok("แผนงาน slot ที่เพิ่งผ่าน → อย่างน้อย 1 นาที (กัน busy-loop)",

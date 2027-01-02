@@ -35,7 +35,17 @@ export function computeNextWake({ tasks = [], plans = [], nowMs = Date.now(), au
   const today = nowIso.slice(0, 10);
 
   for (const t of tasks) {
-    if (t.locked_until && t.locked_until >= nowIso) continue; // มีใครกำลังทำอยู่ — ไม่ปลุกแย่ง
+    const luMs = t.locked_until ? Date.parse(t.locked_until) : NaN;
+    if (Number.isFinite(luMs) && luMs > nowMs) {
+      // v20.1c (แก้งานค้างจริง #445): งานที่กำลังถูกทำอยู่ → ปลุกที่จุด lock หมดอายุพอดี
+      //   เดิมข้ามไปเลย ทำให้ถ้า isolate ตายกลางทาง/ครบงบ 45 วิโดยไม่ error งานจะค้าง
+      //   รอ cron รายชั่วโมง (เคสจริง: งาน #445 ค้าง 15+ นาที) — ตื่นมาเช็คหนึ่งครั้งถูกกว่ามาก
+      //   ถ้างานเสร็จไปแล้ว การตื่นนี้เจอแค่ status=done = ไม่เสียอะไร (safety net)
+      //   กันแย่งงานที่กำลังจบจริง: เผื่อขอบ 5 วิ + processTask ใช้ atomic lock อยู่แล้ว
+      const at = luMs + 5e3;
+      if (next === null || at < next) next = at;
+      continue;
+    }
     const due = Date.parse(t.not_before ?? nowIso);
     if (!Number.isFinite(due)) continue;
     const isUser = USER_SOURCES.has(String(t.source ?? ""));

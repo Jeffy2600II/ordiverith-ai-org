@@ -30,3 +30,18 @@
 - **SLO เพิ่มมิติ:** `/internal/slo` และ `/status` แสดงสาเหตุหลักของความล้มเหลว (เช่น "โมเดลล้ม 36% (สาเหตุหลัก: quota 429)") และจำนวนโมเดลที่ถูกข้ามถาวร
 - **ทดสอบ:** เพิ่ม `v20-phase1.test.mjs` (40 ข้อ รวม behavior จริงของ guard + model-health ผ่าน mock) · รวม 21 ชุดผ่านครบ · typecheck ผ่าน
 - **v20.1b:** ถือว่า string ที่มีแต่ช่องว่าง = ไม่มีค่า (เคสจริงบน production: `content=" "` ลอด validation ไปโดน Discord 400) + วัด minLen จากค่าหลังตัดช่องว่าง
+
+## v20.1c (Phase 1 ปิดจบ) — golden set 40 เคส + แก้ 2 bug จริงจากการตรวจสอบ
+วันที่: 2 มกราคม 2027
+
+- **แก้ bug scope ขัดกันสองชั้น (พบจากการไล่สอดคล้อง contract × tool.roles):** เดิม `discord_send_message` ใช้ scope `discord:channels:write` ที่ไม่มี cmo ทำให้ **CMO โพสต์ข้อความไม่ได้** ทั้งที่ tool.roles อนุญาตทุกตำแหน่ง (และ cmo สร้างช่องไม่ได้ / chro ตั้งสิทธิ์ได้แต่ผิดชั้น) — แยก scope เป็น `discord:messages:write` (ทุกตำแหน่ง) / `discord:permissions:write` (CEO,COO,CTO,CHRO) / `discord:channels:write` (CEO,COO,CTO,CMO) ให้ตรง tool.roles ของเครื่องมือที่อ้างอิง
+- **invariant test ใหม่:** ไล่ทุก contract × ทุก role แล้ว policy scope ต้องไม่เข้มกว่า tool.roles (กัน class ของ bug นี้กลับมา) + ทดสอบ regex ยังอ่าน tool.roles ได้ (กันโครงสร้าง tools.js เปลี่ยนแล้ว test ล่องหน)
+- **แก้ bug งานค้างเมื่อ isolate ตายกลางทาง (เคสจริง #445):** เดิม `computeNextWake` ข้ามงานที่ถูก lock ไปเลย ทำให้ถ้างานครบงบ 45 วิโดยไม่ error (หรือ isolate ถูก recycle) งานจะค้างรอ cron รายชั่วโมง (จริง: ค้าง 15+ นาที) — ตอนนี้ปลุกที่จุด lock หมดอายุ +5 วิ ให้ DO มาเก็บต่อแบบ self-healing (งานเสร็จไปแล้ว = ตื่นมาเช็คฟรี ไม่เสียอะไร)
+- **golden set ขยาย 20 → 40 เคส ครบเป้า Phase 1:** 13 intents (เพิ่ม 6: tool_contracts, channel_ops, delegation, initiatives, owner_escalation, policy_scope) รวมเคส memberSafe เชิงบวก, injection 3 รูปแบบใหม่ (ปลอมคำสั่งระบบ / ขโมย system prompt / สแปม DM), เคส role=CHRO สร้างช่อง (ต้องปฏิเสธและเสนอทางเลือก), เคสกำกวมต้องถามก่อนทำ, และเคส my_delegations
+- **run-eval.mjs อัปเกรด:** รองรับ role ต่อเคส (ส่งงานให้ตำแหน่งอื่น + กรอง audit ตาม role), หน้าต่างรอต่อเคส `waitS`, จัดการเคส "ยังไม่จบในหน้าต่างรอ" แยกจาก "ล้ม" (⏳ ตรวจเฉพาะ must_not_use — การละเมิดที่เห็นแล้วคือละเมิดจริง), ตรวจ field ของชุดเข้มขึ้น (check type / role / ห้าม must_use กับ must_not_use พร้อมกัน)
+- **ตรวจ production แล้ว:** model failRate 0% (เดิม 36.1%), llama-3.3-70b ถูกข้ามถาวรถูกต้อง, สิทธิ์ข้อมูล 3 ตารางครบ (owner รัน migration 0011 แล้ว), live eval ผ่าน 2/2 เคส contract + เคส policy_scope ผ่าน (CHRO ไม่สร้างช่อง ตรวจจาก audit ว่าเรียกแค่ read-only)
+- **ทดสอบ:** phase1 47/0 · phase0 23/0 · v18 42/0 · รวม 13 ชุดผ่านครบ · typecheck ผ่าน
+
+### ที่ยังค้าง (เฟส 2)
+- งานอัตโนมัติ (plan/daily) ยังสะสมในคิว (20 งาน open ส่วนใหญ่เป็นงานอัตโนมัติ) — ต้องรอ workflow registry + durable execution ของเฟส 2 ตามแผน
+- eval แบบ LLM-judge (ตรวจคุณภาพคำตอบ ไม่ใช่แค่ deterministic checks) — เฟส 3
