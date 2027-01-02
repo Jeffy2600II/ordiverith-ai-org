@@ -42,7 +42,13 @@ ok("providers: ทั้งสองอ่าน key จาก env หรือ 
 ok("mesh: งานอัตโนมัติลอง Mistral/Gemini ก่อนชั้นเร็ว", meshSrc.includes('tryExtra("mistral", mistralToolLayer)'));
 ok("mesh: มี cache สำหรับ chatModel (ลดการเรียกซ้ำ)", meshSrc.includes("v19:chat:") && meshSrc.includes("expirationTtl: 3600"));
 ok("planner: เขียน progress note ให้ session ถัดไป", plannerSrc.includes("plan_progress_") && plannerSrc.includes("ความคืบหน้าล่าสุด"));
-ok("planner: บันทึกผลเป็น procedural memory", plannerSrc.includes('tier: "procedural"'));
+// v20.2: การบันทึก procedural memory ของงานแผนย้ายไปอยู่ที่ acceptance.ts (finalizePlanTask)
+//   เพื่อให้ทุกเส้นทาง (คิว/inline/workflow) ได้ประโยชน์เหมือนกัน — planner เรียกใช้ทุกทาง
+{
+  const accSrc = readFileSync(new URL("../src/ops/acceptance.ts", import.meta.url), "utf8");
+  ok("planner: บันทึกผลเป็น procedural memory (ย้ายไป finalizePlanTask ทุกเส้นทางใช้ร่วม)",
+    accSrc.includes('tier: "procedural"') && plannerSrc.includes("finalizePlanTask"));
+}
 ok("memory: recall กรองตาม kind ได้ (procedural แยกจาก fact)", memSrc.includes("kinds") && memSrc.includes('["lesson", "rule"]'));
 ok("/status: แสดงเส้นทาง Model Router", idxSrc.includes("Model Router"));
 const wranglerSrc = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");

@@ -13,6 +13,7 @@ export interface Env {
   TASK_EVENTS?: Queue<unknown>;
   AI?: Ai;
   MAINT_FLOW?: Workflow;
+  AGENT_FLOW?: Workflow; // v20.2 Phase 2: AgentTaskFlow — งาน agent แบบ durable slice
   // vars / secrets (ตั้งผ่าน wrangler — บางตัวอาจยังไม่ได้ตั้ง)
   DISCORD_APP_ID?: string;
   DISCORD_PUBLIC_KEY?: string;

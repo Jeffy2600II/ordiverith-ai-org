@@ -105,6 +105,23 @@ async function dispatchOpenTasks(env) {
   //   · ค้าง > 60 นาที → ปิดเป็น failed พร้อมคำอธิบาย (งานสนทนาไม่ควรค้างข้ามคืน)
   await relieveStuckChats(env).catch((err) => console.error("relieve stuck chats failed:", err.message));
 
+  // v20.2 Phase 2: งานที่ workflow กำลังขับ (marker อายุ < 2 ชม.) ไม่ส่งเข้าคิวซ้ำ —
+  //   กัน "สองคนขับงานเดียว" แย่ง lock กันไปมา (marker หมดอายุ = ล้างให้เอง คิวรับต่อได้)
+  try {
+    const { filterWorkflowDriven } = await import("../ops/acceptance.ts");
+    const removed = await filterWorkflowDriven(env, open);
+    if (removed > 0) {
+      await audit(env, "system", "v20:wf_skip_dispatch", { removed }, true,
+        `ข้าม ${removed} งานที่ workflow กำลังขับอยู่`).catch(() => {});
+    }
+  } catch { /* พัง = ส่งตามเดิม (lock อะตอมมิกยังกันซ้ำอยู่แล้ว) */ }
+
+  // v20.2 Phase 2: เก็บกวาดคำตอบที่ถูก claim แล้วแต่คนส่งตายกลางทาง (bounded — ปกติ 0 งาน)
+  try {
+    const { sweepReplyOutbox } = await import("../ops/outbox.ts");
+    await sweepReplyOutbox(env, { limit: 2 });
+  } catch { /* outbox พัง = ไม่กระทบ dispatch */ }
+
   // v19.2 (แก้ root cause งานค้างข้ามวัน): ctx.waitUntil ของ tick ถูกฆ่าที่ ~30 วิ หลังตอบ response
   //   → งานที่ประมวล >30 วิ (ทุกงาน tool-loop) ตายกลางทางและรีสตาร์ตใหม่เรื่อย ๆ
   //   วิธีแก้: ส่งงานเข้า Cloudflare Queue แทน — consumer มีเวลาถึง 15 นาทีต่อ batch

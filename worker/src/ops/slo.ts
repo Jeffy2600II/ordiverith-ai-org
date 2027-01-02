@@ -21,6 +21,10 @@ export interface SloSnapshot {
   disabledTools: string[];
   modelHealth: { skipped: string[]; paused: string[] };
   budget: { used: number; cap: number } | null;
+  /** v20.2 Phase 2 */
+  workflow: { mode: string; dispatched24h: number; gaveUp24h: number };
+  acceptance: { pass24h: number; fail24h: number };
+  outbox: { pending: number; swept24h: number };
 }
 
 let CACHE: { at: number; data: SloSnapshot | null } = { at: 0, data: null };
@@ -116,6 +120,37 @@ export async function computeSlo(env: Env, { force = false } = {}): Promise<SloS
     budget = { used: b.used, cap: b.cap };
   } catch { /* quota พัง = ไม่มีข้อมูล */ }
 
+  // v20.2 Phase 2: workflow + acceptance + outbox — วัดผลเฟส 2 จาก audit/config จริง
+  let workflow: SloSnapshot["workflow"] = { mode: "off", dispatched24h: 0, gaveUp24h: 0 };
+  let acceptance: SloSnapshot["acceptance"] = { pass24h: 0, fail24h: 0 };
+  let outbox: SloSnapshot["outbox"] = { pending: 0, swept24h: 0 };
+  try {
+    const { workflowStats } = await import("./workflow-registry.ts");
+    const ws = await workflowStats(env);
+    const [wfAudit, accAudit, sweptAudit, obRows] = await Promise.all([
+      sb(env, "GET", `agent_audit?tool=in.(v20:wf_dispatched,v20:wf_gave_up)&created_at=gte.${since}&select=tool&limit=200`).catch(() => []),
+      sb(env, "GET", `agent_audit?tool=eq.v20:acceptance&created_at=gte.${since}&select=ok&limit=200`).catch(() => []),
+      sb(env, "GET", `agent_audit?tool=eq.v20:outbox_swept&created_at=gte.${since}&select=id&limit=50`).catch(() => []),
+      sb(env, "GET", `agent_config?select=key,value&key=like.${encodeURIComponent("outbox:task:*")}&limit=100`).catch(() => []),
+    ]);
+    const wfRows = (Array.isArray(wfAudit) ? wfAudit : []) as { tool?: string }[];
+    const accRows = (Array.isArray(accAudit) ? accAudit : []) as { ok?: boolean }[];
+    const obList = (Array.isArray(obRows) ? obRows : []) as { value?: { st?: string } }[];
+    workflow = {
+      mode: ws.mode,
+      dispatched24h: wfRows.filter((r) => r.tool === "v20:wf_dispatched").length,
+      gaveUp24h: wfRows.filter((r) => r.tool === "v20:wf_gave_up").length,
+    };
+    acceptance = {
+      pass24h: accRows.filter((r) => r.ok).length,
+      fail24h: accRows.filter((r) => !r.ok).length,
+    };
+    outbox = {
+      pending: obList.filter((r) => r?.value?.st === "claimed").length,
+      swept24h: Array.isArray(sweptAudit) ? (sweptAudit as unknown[]).length : 0,
+    };
+  } catch { /* เฟส 2 วัดไม่ได้ = ศูนย์ — ไม่บล็อก SLO ที่เหลือ */ }
+
   const snap: SloSnapshot = {
     at: new Date().toISOString(),
     windowHours: 24,
@@ -130,6 +165,9 @@ export async function computeSlo(env: Env, { force = false } = {}): Promise<SloS
     disabledTools,
     modelHealth,
     budget,
+    workflow,
+    acceptance,
+    outbox,
   };
   CACHE = { at: Date.now(), data: snap };
   // จดสถานะสิทธิ์ข้อมูลวันละครั้ง — กัน "fallback เงียบ" โดยไม่มีใครเห็น (รายงาน v20 ข้อ 5.5)
@@ -156,5 +194,15 @@ export function sloLine(s: SloSnapshot): string {
   const topCls = Object.entries(s.modelFailuresByClass).sort((x, y) => y[1] - x[1]).find(([, n]) => n > 0);
   const clsLine = topCls ? ` (สาเหตุหลัก: ${topCls[0]} ${topCls[1]})` : "";
   const skipped = s.modelHealth.skipped.length ? ` · โมเดลข้ามถาวร ${s.modelHealth.skipped.length}` : "";
-  return `📈 SLO 24 ชม.: งานสำเร็จ ${tr} · โมเดลล้ม ${mr}${clsLine} · งาน p95 ${p95} · ค้าง>60 นาที ${s.stuckOver60m}${dead}${skipped}${grants}`;
+  // v20.2 Phase 2: บรรทัด workflow/acceptance (แสดงเฉพาะเมื่อมีสัญญาณจริง — defensive ต่อ snapshot เก่า)
+  const acc = s.acceptance ?? { pass24h: 0, fail24h: 0 };
+  const wf = s.workflow ?? { mode: "off", dispatched24h: 0, gaveUp24h: 0 };
+  const obx = s.outbox ?? { pending: 0, swept24h: 0 };
+  const accTotal = acc.pass24h + acc.fail24h;
+  const wfLine = wf.dispatched24h > 0
+    ? ` · workflow ${wf.dispatched24h} งาน${wf.gaveUp24h ? ` (คืนระบบเดิม ${wf.gaveUp24h})` : ""}`
+    : (wf.mode === "on" ? " · workflow เปิด (ยังไม่มีงานวิ่ง)" : "");
+  const accLine = accTotal > 0 ? ` · acceptance ${(acc.pass24h / accTotal * 100).toFixed(0)}% (${acc.pass24h}/${accTotal})` : "";
+  const obLine = obx.pending > 0 ? ` · ⚠️ คำตอบค้างส่ง ${obx.pending}` : "";
+  return `📈 SLO 24 ชม.: งานสำเร็จ ${tr} · โมเดลล้ม ${mr}${clsLine} · งาน p95 ${p95} · ค้าง>60 นาที ${s.stuckOver60m}${dead}${skipped}${grants}${wfLine}${accLine}${obLine}`;
 }

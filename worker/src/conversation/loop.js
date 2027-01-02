@@ -448,6 +448,14 @@ async function runChat(env, task, { budgetMs = 24e3 } = {}) {
       if (/ask_colleague|delegate/.test(tc.function.name) && String(result).startsWith("ส่งคำถามแล้ว")) waiting = true;
     }
     steps++;
+    // v20.2 Phase 2 checkpoint: เขียนบริบท (ข้อความ+ผลเครื่องมือ) ลง history ทุกรอบ —
+    //   ถ้า invocation ตายกลางทาง (50 subrequest / waitUntil ถูกฆ่า / workflow slice จบ)
+    //   รอบถัดไปเริ่มจากจุดเดียวกันนี้ ไม่เสียผลงานทั้งหมดไปเริ่มใหม่ (เคสจริงจาก
+    //   v20.1d-f: retry 1/3/10 นาทีต้องไล่ทำทีละเศษเพราะ context หายทุกรอบ)
+    //   สำคัญ: ไม่แตะ locked_until (ต่างจาก save()) — งานที่กำลังทำอยู่ห้ามถูกแย่ง
+    await sb(env, "PATCH", `agent_tasks?id=eq.${task.id}`,
+      { steps, history: flattenForSave(msgs).slice(-30) }, "return=minimal")
+      .catch((e) => console.error("checkpoint failed:", e.message));
     if (waiting) {
       // ⚡ ประมวลผลคำถามของเพื่อนร่วมทีม "ทันที" (ไม่ต้องรอ cron) — บทสนทนาข้ามฝ่ายต่อเนื่องเป็นชิ้นเดียว
       const child = (await sb(env, "GET", `agent_tasks?parent_id=eq.${task.id}&source=eq.colleague&status=eq.open&order=id.desc&limit=1`).catch(() => null))?.[0];
@@ -495,6 +503,17 @@ async function sendReply(env, task, text) {
     const safe = await safeText(env, text, { where: `task#${task.id}` });
     // v7.2: งานข้ามฝ่ายที่ตอบลงช่องผู้ใช้ ใส่ชื่อตำแหน่งนำหน้า — ให้เห็นชัดว่าฝ่ายไหนตอบรับและรายงาน
     const label = task.source === "delegate" || task.source === "initiative" ? `**[${String(task.role).toUpperCase()}]** ` : "";
+    // v20.2 Phase 2 outbox (ADR-5): อ้างสิทธิ์การส่งก่อนส่งจริง — finishTaskInner ปิดสถานะ
+    //   done ก่อนส่ง ถ้าตายคั่นกลาง = คำตอบหายเลย (retry เจอ busy ไม่มีใครส่งซ้ำ) — ตอนนี้
+    //   claim ไว้ที่ outbox แล้ว sweep หยิบมาส่งใหม่ได้ / ส่งซ้ำจาก retry ถูกข้าม (already-sent)
+    //   outbox พัง = fail-open ส่งตรงตามพฤติกรรมเดิม ไม่บล็อกคำตอบ
+    let obMark = null;
+    try {
+      const { claimReplyOutbox, markReplySent } = await import("../ops/outbox.ts");
+      const c = await claimReplyOutbox(env, task.id, label + safe);
+      if (c.kind === "already-sent") return { sent: 1, total: 1, ids: c.ids ?? [], deduped: true };
+      if (c.kind === "claimed" || c.kind === "takeover") obMark = (ids) => markReplySent(env, task.id, ids);
+    } catch { /* fail-open */ }
     // v17 2A: ถ้ามีข้อความสถานะ "🔎 กำลังตรวจ..." ค้างอยู่ (งานจบรอบถัดไป) → edit เป็นคำตอบแทนโพสต์ใหม่ซ้อน
     //   id ถูกจดไว้ใน history รูปแบบ status_message_id=... โดย /internal/task ตอนงานยังไม่จบ
     const hist = Array.isArray(task.history) ? task.history : [];
@@ -503,7 +522,10 @@ async function sendReply(env, task, text) {
       const stId = String(stMsg.content).replace("status_message_id=", "").trim();
       const { editStatus } = await import("../platform/dc.js");
       const edited = await editStatus(env, task.reply_channel_id, stId, (label + safe).slice(0, 1900));
-      if (edited) return { sent: 1, total: 1, ids: [stId], editedStatus: true };
+      if (edited) {
+        await obMark?.([stId]);
+        return { sent: 1, total: 1, ids: [stId], editedStatus: true };
+      }
       // edit ไม่ได้ (ข้อความหาย) → ไปโพสต์ใหม่ปกติ คำตอบไม่หาย
     }
     // v15 Output Integrity: ไม่ตัด+เติม "…" อีก — ยาวเท่าไหร่แยกส่งเป็นหลายข้อความต่อเนื่องจนจบ
@@ -513,6 +535,7 @@ async function sendReply(env, task, text) {
     if (r.ids?.length) {
       await sb(env, "PATCH", `agent_tasks?id=eq.${task.id}`, { bot_message_id: r.ids[0] }, "return=minimal").catch(() => {});
     }
+    await obMark?.(r.ids ?? []);
     return r;
   } catch (e) {
     console.error("sendReply failed:", e.message);

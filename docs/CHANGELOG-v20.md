@@ -56,3 +56,33 @@
 4. **v20.1f (planner quota burn):** หลังคิวกลับมาทำงาน เจอ v18:plan_created ถี่ 3 ครั้ง/70 วิ — INSERT ลง agent_plans ล้มด้วย `permission denied for sequence agent_plans_id_seq` (migration 0011 ให้สิทธิ์ตารางแต่ลืม sequence) → ensureDailyPlan สร้างแผนใหม่ทุก tick เผาโมเดล ~1200 token ทุก 30-60 วิ · แก้ฝั่งโค้ด: INSERT ล้ม → จำ TABLE_OK=false + ถอยไปเขียน config · แก้ฝั่ง DB: `supabase/migrations/0012_grants_write_and_sequences.sql` รอ owner รัน
 
 ผลรวมหลัง deploy: คิว process งานจริงครั้งแรกตั้งแต่ v19.2 (audit 10:13 เห็น CHRO/COO รันเครื่องมือผ่านคิว) · ข้อจำกัดที่เหลือ: free tier จำกัด 50 subrequest/invocation ทำให้งาน tool-loop ยาวตายกลางทางเป็นระยะ — กลไก retry (lock หมด → DO ปลุก → dispatch ใหม่) ต่องานให้ไล่ทีละส่วนจนจบ (การแก้ถาวรคือ workflow checkpoint ตามแผนเฟส 2) · RPC mem_* ยังไม่ถูกสร้างใน Supabase (ความจำเดิน config fallback — ต้องออกแบบ DDL แยก)
+
+## v20.2 (Phase 2) — Workflow registry + durable execution + outbox + acceptance
+วันที่: 2 มกราคม 2027 · ต่อจาก v20.1f · สถานะเริ่มต้น: flag `workflow_mode=off` (พฤติกรรมเดิมทุกอย่าง)
+
+### ผล migration 0012 ที่ owner รัน (ตรวจแล้วด้วย production จริง)
+- INSERT `agent_plans` ผ่าน sequence ได้ (201) · INSERT `agent_quota_ledger` ได้ (201) — สิทธิ์ครบตามเป้า
+- วงจรเผาโควตาของ planner หยุดนิ่งหลัง v20.1f (เหตุการณ์ plan_created สุดท้าย 10:16 UTC — ไม่มีซ้ำเลย)
+- แผนวันนี้ยังอยู่ใน config (เขียนตอน fallback) — จะกลับเขียนตารางเมื่อสร้างแผนวันใหม่ (isolate รีไซเคิล + INSERT ใช้ได้แล้ว)
+
+### สิ่งที่ทำในรอบนี้ (ตามสเปกเฟส 2 ของรายงาน v20 บท 8 + ADR-1/ADR-5)
+- **Checkpoint ต่อรอบ (loop.js):** runChat เขียนข้อความ+ผลเครื่องมือลง task.history ทุกรอบ (ไม่แตะ locked_until) — งานที่ตายกลางทาง (50 subrequest / waitUntil ถูกฆ่า / จบ slice) เริ่มต่อจากจุดเดียวกัน ไม่เสียบริบททั้งก้อนไปเริ่มใหม่ — แก้ root cause ที่ทำให้ retry 1/3/10 นาทีต้องไล่ทำทีละเศษ
+- **AgentTaskFlow (task-flow.ts + wrangler AGENT_FLOW):** งาน agent วิ่งบน Cloudflare Workflows แบบ slice ละ 45 วิ (subrequest สด 50 ลูกต่อ slice) — slice ตาย = engine เดินต่อจาก step ล่าสุดเอง · step ห้าม throw (ทุกอย่าง normalize เป็นผลลัพธ์) · งานที่ถูกจัดการต่อโดยกลไกเดิมแล้ว (คิวรอโควตา/รอเพื่อนร่วมทีม/deferred/retry จัดเวลาแล้ว) = ถอนตัวอย่างสง่างาม (give-up: ล้าง marker + จดเหตุผล)
+- **Workflow registry (workflow-registry.ts):** จุดเข้าเดียว `dispatchAgentTask` — id deterministic (`at-<taskId>` ส่งซ้ำไม่เกิด instance ใหม่) + งบรายวัน 40 instance + flag `workflow_mode` (ค่าเริ่มต้น off = rollback ได้ทันทีโดยไม่ deploy) · planner ส่งงานแผนเข้า workflow ก่อน ไม่ได้ค่อยไปคิวเดิม
+- **Marker กันสองคนขับงานเดียว (acceptance.ts):** งานที่ workflow ขับอยู่ (marker อายุ < 2 ชม.) ถูกข้ามโดย dispatchOpenTasks — กัน workflow กับคิวแย่ง lock กันไปมา · marker หมดอายุ = ล้างอัตโนมัติ คิวรับต่อได้
+- **Outbox คำตอบงาน (outbox.ts + sendReply):** อ้างสิทธิ์ก่อนส่ง (INSERT ignore-duplicates ที่ PK = atomic) — แก้ทั้งสองอาการจริง: ตายคั่นระหว่าง "ปิดสถานะ done" กับ "ส่งคำตอบ" = คำตอบหายไปเลย (ไม่มีใครส่งซ้ำ) และ retry ส่งซ้ำ · claimed ค้าง > 3 นาที = sweep หยิบมาส่งใหม่จาก text ที่เก็บไว้ · outbox พัง = fail-open ส่งตรงตามเดิม
+- **Acceptance ของงานแผน (acceptance.ts):** `finalizePlanTask` = จุดเดียวปิดงานแผนทุกเส้นทาง (คิว/inline/workflow) — ประเมิน deterministic (done + มีผลงาน + ไม่ใช่ NOOP) พร้อม evidence (steps/result_head) จด audit `v20:acceptance` + ตรา ✅/❌ ที่ผล session + progress note + procedural memory (ย้ายมารวมจาก planner.js) — ทำให้เกณฑ์เฟส 2 "งานแผนมีผลงานและตรวจ acceptance ได้" วัดได้จริง (LLM-judge ของ done_condition ไว้เฟส 3)
+- **SLO ใหม่:** `/internal/slo` + `/status` เพิ่มมิติ workflow (โหมด/จำนวน/คืนระบบเดิม) · acceptance (ผ่านกี่จากกี่) · outbox (คำตอบค้างส่ง) — ทุกอย่างคำนวณจาก audit/config จริง ไม่ต้อง DDL
+- **`/internal/wf-dispatch`:** ส่งงานเข้า workflow ด้วยมือ (ล็อค x-internal-secret) — ใช้ E2E/ops โดยไม่ต้องรอ slot ของแผน
+- **แก้ 2 bug จริงที่พบจาก production ระหว่างทำ (เคสแผนวันนี้ที่ค้างอยู่ใน config):**
+  1. `runDuePlanSessions` claim แผนผ่านตารางเสมอแม้แผนอยู่ใน config (id string) → PATCH พังเงียบ → session วิ่งไม่ได้ทั้งวัน — แก้: แยกเส้นทางตามชนิด id
+  2. `setPlanStatus` เขียนตารางเสมอเมื่อ SELECT ได้ แม้แผนอยู่ใน config → `plan_stale_closed` ยิงซ้ำ 3 ครั้ง (11:30/12:00×2) โดยสถานะแผนไม่เคยเปลี่ยน — แก้แล้ว + เคส 09:00 ที่ค้าง running จะถูกปิดถูกต้องหลัง deploy
+
+### การทดสอบ
+- ใหม่ `v20-phase2.test.mjs` 48 ข้อ (claim/dedup/takeover · acceptance · marker · dispatch idempotent+งบรายวัน · flow ทุกกิ่งรวม deferred/waiting/not_before · sweep · แก้ 2 bug ของแผน config)
+- อัปเดต v19-router-memory (procedural memory ย้ายที่) + sloLine defensive ต่อ snapshot เก่า
+- รวม 22 ชุดผ่านครบ · typecheck ผ่าน
+
+### ที่ยังค้าง
+- เปิด flag `workflow_mode=on` หลังตรวจ production แล้ว (ทำหลัง deploy รอบนี้)
+- RPC mem_* (ความจำยังเดิน config fallback — งานออกแบบ DDL แยก) · LLM-judge eval (เฟส 3)

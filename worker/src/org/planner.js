@@ -212,7 +212,10 @@ async function runDuePlanSessions(env, now = new Date()) {
   if (!due) return { mode, ran: 0 };
 
   // claim (กันทำซ้ำระหว่าง isolate)
-  if (await plansTable(env)) {
+  // v20.2 fix (เคสจริง 2 ม.ค.): แผนที่เก็บใน config (มาจาก fallback ตอน INSERT ตารางพัง) มี id
+  //   เป็น string รูป "วันที่-เวลา" — เดิม claim ด้วย PATCH ตารางเสมอเมื่อ SELECT ได้ = พังเงียบ ๆ
+  //   ทุกครั้ง (PostgREST หา id ตัวเลขไม่เจอ) ทำให้ session วิ่งไม่ได้เลยทั้งวัน
+  if (await plansTable(env) && Number.isFinite(Number(due.id))) {
     const claimed = (await sb(env, "PATCH", `agent_plans?id=eq.${due.id}&status=eq.planned`, { status: "running", claimed_at: new Date().toISOString() }, "return=representation").catch(() => null))?.[0];
     if (!claimed) return { mode, ran: 0 };
   } else {
@@ -251,6 +254,16 @@ async function runDuePlanSessions(env, now = new Date()) {
     await setPlanStatus(env, date, due, "planned");
     return { mode, ran: 0 };
   }
+  // v20.2 Phase 2: workflow-first — งานแผนวิ่งบน Cloudflare Workflows (durable slice
+  //   ต่อรอบ + checkpoint ที่ history) เมื่อเปิด flag workflow_mode; ปิด/ไม่มี binding →
+  //   คิวเดิม (พฤติกรรมเดิมทุกอย่าง — กติกา rollback ของแผนเฟส 2)
+  try {
+    const { dispatchAgentTask } = await import("../ops/workflow-registry.ts");
+    const wf = await dispatchAgentTask(env, { taskId: created.id, plan: { date, slotTime: due.slot_time } });
+    if (wf.dispatched) {
+      return { mode, ran: 1, queued: true, via: "workflow", instance: wf.id };
+    }
+  } catch { /* dispatch พัง = ไปทางคิวเดิม */ }
   // v19.2: ส่งงานเข้า queue (consumer มีเวลา 15 นาที) แทนการรันใน tick ที่ถูกฆ่าที่ ~30 วิ
   //   fallback: ไม่มี queue = รัน inline แบบเดิม
   if (env.TASK_EVENTS?.send) {
@@ -258,29 +271,19 @@ async function runDuePlanSessions(env, now = new Date()) {
     return { mode, ran: 1, queued: true };
   }
   const r = await processTask(env, created.id, { budgetMs: 45e3 }).catch((e) => ({ done: false, error: String(e.message ?? e) }));
-  const status = r?.done ? "done" : "failed";
-  const summary = String(r?.text ?? r?.error ?? "").slice(0, 600);
-  await setPlanStatus(env, date, due, status, summary);
-  await audit(env, due.role, "v18:plan_session", { plan_id: due.id, status }, status === "done",
-    `session ${due.slot_time} ${status}`).catch(() => {});
-  // v19: เขียน progress note ให้ session ถัดไป + บันทึกเป็น procedural memory
+  // v20.2: ปิด session + acceptance ผ่านจุดเดียว (เดิมกระจายโลจิกอยู่ที่นี่)
   try {
-    await setConfig(env, `plan_progress_${date}`, JSON.stringify({
-      slot: due.slot_time, role: due.role, status, summary,
-      updatedAt: new Date().toISOString(),
-    })).catch(() => {});
-    const { rememberTier } = await import("../memory/memory.js");
-    await rememberTier(env, {
-      tier: "procedural", scope: "team", role: due.role,
-      text: `แผนวันที่ ${date} session ${due.slot_time} (${due.role}) ผล=${status}: ${summary.slice(0, 220)}`,
-      importance: status === "done" ? 3 : 4,
-    }).catch(() => {});
+    const { finalizePlanTask } = await import("../ops/acceptance.ts");
+    await finalizePlanTask(env, { taskId: created.id, plan: { date, slotTime: due.slot_time } });
   } catch { /* ไม่กระทบงานหลัก */ }
-  return { mode, ran: 1, status };
+  return { mode, ran: 1, status: r?.done ? "done" : "failed" };
 }
 
 async function setPlanStatus(env, date, row, status, result) {
-  if (await plansTable(env)) {
+  // v20.2 fix (เคสจริง: plan_stale_closed ยิงซ้ำ 3 ครั้งเพราะอัปเดตไม่เคยลง config):
+  //   เดิมเขียนตารางเสมอเมื่อ SELECT ได้ แม้แผนจะอยู่ใน config (id string) — PATCH พังเงียบ
+  //   แล้ว return = สถานะแผน config ไม่เคยเปลี่ยน ระบบปิด session เดิมซ้ำทุก tick
+  if (Number.isFinite(Number(row.id))) {
     await sb(env, "PATCH", `agent_plans?id=eq.${row.id}`, { status, ...(result ? { result } : {}) }, "return=minimal").catch(() => {});
     return;
   }

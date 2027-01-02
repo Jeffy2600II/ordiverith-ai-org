@@ -105,6 +105,24 @@ async function handleInternal(request, env, ctx, url) {
     }
   }
 
+  // v20.2 Phase 2: ส่งงานเข้า AgentTaskFlow ด้วยมือ (E2E/ops) — เคารพ flag เหมือนเส้นทางจริง
+  //   ใช้ตรวจว่า binding ใช้ได้จริง + วัดพฤติกรรม give-up/finalize โดยไม่ต้องรอ slot ของแผน
+  if (url.pathname === "/internal/wf-dispatch") {
+    const body = await request.json().catch(() => ({}));
+    const taskId = Number(body.taskId ?? body.task_id);
+    if (!Number.isFinite(taskId) || taskId <= 0) return Response.json({ error: "ต้องใส่ taskId" }, { status: 400 });
+    try {
+      const { dispatchAgentTask, workflowStats } = await import("./ops/workflow-registry.ts");
+      const r = await dispatchAgentTask(env, {
+        taskId,
+        ...(body.plan?.date && body.plan?.slotTime ? { plan: { date: String(body.plan.date), slotTime: String(body.plan.slotTime) } } : {}),
+      });
+      return Response.json({ ...r, stats: await workflowStats(env) });
+    } catch (e) {
+      return Response.json({ error: String(e.message).slice(0, 300) }, { status: 500 });
+    }
+  }
+
   if (url.pathname === "/internal/task") {
     const body = await request.json().catch(() => ({}));
     const role = resolveRole(body.role ?? "ceo");
@@ -839,12 +857,11 @@ export default {
         const b = bodyOf(m);
         if ((b?.type === "task.deferred" || b?.type === "task.run") && b.id) {
           const r = await processTask(env, Number(b.id), { budgetMs: 9e4 });
-          // งานแผน: อัปเดตสถานะ session ให้เสร็จ/ล้มเหลวหลังประมวลผลจบ
+          // งานแผน: ปิด session + ตรวจ acceptance ที่จุดเดียว (v20.2 — ทุกเส้นทางใช้ร่วมกัน)
           if (b?.plan?.date && b?.plan?.slotTime) {
             try {
-              const { setPlanStatusBySlot } = await import("./org/planner.js");
-              const row = (await sb(env, "GET", `agent_tasks?id=eq.${Number(b.id)}&select=status&limit=1`).catch(() => []))?.[0];
-              await setPlanStatusBySlot(env, b.plan.date, b.plan.slotTime, row?.status === "done" ? "done" : "failed", "");
+              const { finalizePlanTask } = await import("./ops/acceptance.ts");
+              await finalizePlanTask(env, { taskId: Number(b.id), plan: { date: b.plan.date, slotTime: b.plan.slotTime } });
             } catch { /* อัปเดตแผนไม่ได้ = ไม่กระทบงานหลัก */ }
           }
           // v19.4 แก้ "งานค้าง 60 นาที": เดิมถ้างบ 90 วิหมดกลางทาง (โมเดลช้า/tool-loop ยาว)
@@ -885,3 +902,5 @@ export default {
 export { SchedulerDO };
 // v19: Workflow งานบ้านกลางคืน (bindings ชื่อ MAINT_FLOW)
 export { MaintenanceFlow };
+// v20.2 Phase 2: Workflow งาน agent แบบ durable slice (bindings ชื่อ AGENT_FLOW)
+export { AgentTaskFlow } from "./ops/task-flow.ts";

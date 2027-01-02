@@ -41,8 +41,15 @@ queue = "task-events"
 max_batch_size = 5
 max_retries = 2
 
-# v19: งานหลายขั้นที่ resume ได้ (กลั่นความจำ + สำรองสมองกลางคืน) — แพลนฟรี 3,000 steps/วัน
+# v19: งานหลายขั้นที่ resume ได้ (กลั่นความจำ + สำรองสมองกลางคืน) — ฟรี 3,000 steps/วัน
 [[workflows]]
 name = "maintenance-flow"
 binding = "MAINT_FLOW"
 class_name = "MaintenanceFlow"
+
+# v20.2 Phase 2: งาน agent แบบ durable execution (งานแผน/tool-loop ยาว — slice ต่อรอบ
+#   พร้อม checkpoint ที่ task.history) เปิด/ปิดด้วย config workflow_mode (ค่าเริ่มต้น off)
+[[workflows]]
+name = "agent-task-flow"
+binding = "AGENT_FLOW"
+class_name = "AgentTaskFlow"
