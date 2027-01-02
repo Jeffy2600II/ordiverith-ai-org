@@ -22,6 +22,7 @@ import { describeAction, safeText } from "../safety/gate-output.js";
 import { openMeeting } from "../org/meetings.js";
 import { proposeInitiative, updateInitiative, listInitiatives } from "../org/initiatives.js";
 import { findGrant, findDenial } from "../org/permissions.js";
+import { toolDisabledReason, recordToolHealth } from "../ops/tool-health.ts";
 import { userContextOf, a2aEnvelope, a2aHistory } from "../org/relay.js";
 // v8: delegate ทำทันที — import processTask แบบ lazy (กัน circular import: agent.js → guard.js → tools.js → agent.js)
 let processTaskFn = null;
@@ -1396,7 +1397,7 @@ const CORE_TOOLS = new Set([
   "propose_initiative", "initiative_list", "initiative_update",
   "call_meeting",
   // เฉพาะตำแหน่ง (กรองซ้ำกับ roles ใน toolsFor อยู่แล้ว)
-  "cf_get", "cf_list_routes", "db_select", "db_list_tables", "tool_stats",          // cto (+ceo ได้ tool_stats) — v14: list_* ช่วยปิดช่องเดา
+  "db_select", "db_list_tables", "tool_stats",          // cto (+ceo ได้ tool_stats) — v14: list_* ช่วยปิดช่องเดา
   // หมายเหตุ: discord_send_message / discord_list_channels / discord_delete_channel ไม่อยู่ใน core
   //   (usage จริง 1-5 call/สัปดาห์ และ discord_api ครอ action เดียวกัน) — execTool ยังรันได้ตามปกติ
   //   เมื่อโมเดลเรียกชื่อตรงๆ และ error path ของ resolve/discord_api จะชี้ไปให้เอง
@@ -1457,6 +1458,9 @@ async function execTool(env, role, name, args, { trusted = true, fromQueue = fal
   try {
     if (!tool) throw new Error(`ไม่มีเครื่องมือชื่อ ${name}`);
     if (!tool.roles.includes(role)) throw new Error(`${role.toUpperCase()} ไม่มีสิทธิ์ใช้ ${name}`);
+    // v20: เครื่องมือที่ล้มบ่อยใน 24 ชม. ถูกปิดชั่วคราวข้าม isolate — กันเรียกซ้ำเปล่า (เคส cf_get)
+    const disabled = await toolDisabledReason(env, name).catch(() => null);
+    if (disabled) throw new Error(disabled);
     // v14 ระยะ 6: per-tool breaker — เครื่องมือที่เพิ่งล้มติด ๆ พักอยู่ ไม่ยิงซ้ำเปล่า
     //   (ยกเว้นการ์ดอนุมัติ/คิว — พวกนั้นสร้าง pending ไม่ใช่ call ภายนอก)
     if (tool.risk !== "high") {
@@ -1502,10 +1506,12 @@ async function execTool(env, role, name, args, { trusted = true, fromQueue = fal
     const t0 = Date.now();
     const out = await tool.run(env, a, { role, taskId });
     toolBreakerRecord(name, true);
+    await recordToolHealth(env, name, true).catch(() => {});
     await audit(env, role, name, a, true, `ms=${Date.now() - t0} ${String(out).slice(0, 1400)}`.slice(0, 1500));
     return String(out).slice(0, 1800);
   } catch (e) {
     toolBreakerRecord(name, false); // v14 ระยะ 6: นับต่อ breaker (แม้ error จาก validation ก็กัน spam ได้)
+    await recordToolHealth(env, name, false).catch(() => {});
     await audit(env, role, name, a, false, e.message);
     return `ผิดพลาด: ${e.message}`;
   }

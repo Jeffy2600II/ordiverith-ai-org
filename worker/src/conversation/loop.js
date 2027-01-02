@@ -206,12 +206,14 @@ async function runChat(env, task, { budgetMs = 24e3 } = {}) {
       ? `\nผู้พูดในรอบนี้: ${spkIsOwner ? `เจ้าของเซิร์ฟเวอร์${spkName ? ` ชื่อ ${spkName}` : ""}` : spkName ? `สมาชิกชื่อ ${spkName}` : spkId ? `สมาชิก [ID ${spkId}]` : ""} — คำว่า "ฉัน/ผม/คุณ(เมื่อผู้ใช้พูดถึงตัวคนอื่น)" ในคำถามอ้างถึงผู้พูดคนนี้ ไม่ใช่คุณ`
       : "";
 
+  // v20 context budget: บริบทเป็นทรัพยากรจำกัด — ตัดส่วนที่เกินงบออกก่อนเข้าโมเดล
+  //   (รายงาน v20 ข้อ 6.5; อ้างอิง context rot จาก Anthropic [2])
   const ctxText =
-    `[บริบทของรอบนี้]\n` +
+    (`[บริบทของรอบนี้]\n` +
     `วันที่/เวลาปัจจุบัน (UTC): ${new Date().toISOString()} (ไทย = UTC+7)` +
     speakerBlock +
     (await moodLine(env).catch(() => "")) + // v17 1B: mood ย้ายมา per-call — system prefix นิ่งเป๊ะ แคชไม่พัง
-    (memoryBlock ? memoryBlock : "");
+    (memoryBlock ? memoryBlock : "")).slice(0, 6000);
 
   const hist = (Array.isArray(task.history) ? task.history : []).map((h) => ({ role: h.role, content: String(h.content ?? "") }));
   // resume: history เก่าอาจมี [บริบทของรอบนี้] นำหน้าอยู่แล้ว — ใช้ของเดิม ไม่แนบซ้ำ
@@ -219,6 +221,30 @@ async function runChat(env, task, { budgetMs = 24e3 } = {}) {
   const msgs0 = hist.length
     ? (hasCtx ? hist : [{ role: "user", content: ctxText }, ...hist])
     : [{ role: "user", content: `${ctxText}\n\n[ข้อความ/งานของคุณ]\n${String(task.goal ?? "")}` }];
+  // v20 context budget: ประมาณ token (ไทย/อังกฤษ ~3.2 ตัวอักษร/token) แล้วตัดข้อความเก่าถ้าเกินงบ
+  //   เกณฑ์: system+tool schema+history รวมกันไม่เกิน context_budget (ค่าเริ่มต้น 12,000)
+  //   ตัดเฉพาะรายการเก่า ไม่แตะ 2 รายการล่าสุด (คำถาม/คำตอบล่าสุดต้องอยู่ครบ)
+  {
+    const estTok = (m) => Math.ceil(String(m?.content ?? "").length / 3.2);
+    const CTX_BUDGET = Number(cfg?.context_budget) || 12000;
+    let total = msgs0.reduce((n, m) => n + estTok(m), 0) + estTok({ content: system }) + estTok({ content: JSON.stringify(schemas) });
+    let trimmed = 0;
+    while (msgs0.length > 4 && total > CTX_BUDGET) {
+      const removed = msgs0.splice(1, 1)[0]; // เก็บรายการแรก (บริบทรอบนี้) ไว้ถ้ามี
+      total -= estTok(removed);
+      trimmed++;
+    }
+    for (const m of msgs0) {
+      if (String(m.content ?? "").length > 3000) {
+        m.content = String(m.content).slice(0, 1500) + "\n…(ตัดเพื่องบบริบท)…\n" + String(m.content).slice(-800);
+      }
+    }
+    if (trimmed) {
+      await audit(env, task.role ?? "system", "context_budget",
+        { task_id: task.id, trimmed, est_tokens: total, budget: CTX_BUDGET }, true,
+        `ตัดบริบทเก่า ${trimmed} รายการ (ประมาณ ${total} token, งบ ${CTX_BUDGET})`).catch(() => {});
+    }
+  }
   let msgs = msgs0; // v17 2C: ให้ reassign ได้ตอน compaction (บีบผลเครื่องมือเก่า)
 
   let steps = task.steps ?? 0;

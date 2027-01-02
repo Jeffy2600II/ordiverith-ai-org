@@ -95,6 +95,16 @@ async function handleInternal(request, env, ctx, url) {
     return Response.json({ ok: true, from: "scheduler-do" });
   }
 
+  // v20 Phase 0: SLO + สุขภาพข้อมูล (ไม่ต้องมี DDL) — ให้ owner/CI เห็น baseline ได้ทุกเมื่อ
+  if (url.pathname === "/internal/slo") {
+    try {
+      const { computeSlo } = await import("./ops/slo.ts");
+      return Response.json(await computeSlo(env, { force: url.searchParams.get("force") === "1" }));
+    } catch (e) {
+      return Response.json({ error: String(e.message).slice(0, 200) }, { status: 500 });
+    }
+  }
+
   if (url.pathname === "/internal/task") {
     const body = await request.json().catch(() => ({}));
     const role = resolveRole(body.role ?? "ceo");
@@ -128,6 +138,16 @@ async function handleInternal(request, env, ctx, url) {
     //   (เคสจริง #366: owner ถาม "ฉันเป็นใคร" โมเดลไม่มีสัญญาณว่ามีคนอื่นในประโยค → แนะนำตัวเองแทน)
     const goalText = `[${who} ถาม${where}] ${String(body.question ?? "").slice(0, 1400)}`;
 
+    // v20 idempotency: ข้อความ Discord หนึ่งฉบับ = งานเดียว (กัน retry ของ gateway สร้างซ้ำ)
+    //   ใช้ reply_message_id เป็น natural key (ไม่ต้องเพิ่มคอลัมน์) — ถ้ามีงานเปิดอยู่แล้วให้งานเดิม
+    if (body.message_id) {
+      const dup = (await sb(env, "GET",
+        `agent_tasks?reply_message_id=eq.${encodeURIComponent(String(body.message_id))}&status=eq.open&select=id&limit=1`
+      ).catch(() => null))?.[0];
+      if (dup?.id) {
+        return Response.json({ ok: true, task_id: dup.id, status: "pending", text: null, duplicate: true });
+      }
+    }
     const created = await sb(env, "POST", "agent_tasks", {
       role,
       goal: goalText,
@@ -658,6 +678,12 @@ async function handleCommandCore(interaction, env, ctx) {
           routerLine = `🧭 Model Router — ผู้ใช้: ${u.order.join(" → ") || "ไม่มี provider"} · อัตโนมัติ: ${a.order.join(" → ") || "ไม่มี provider"}` +
             (u.skipped.length ? `\n⬜ ยังไม่เปิด: ${u.skipped.join(", ")}` : "");
         } catch { /* ไม่แสดงก็ไม่กระทบ /status */ }
+        // v20: บรรทัด SLO — วัดจากข้อมูลจริง 24 ชม. (งานสำเร็จ/โมเดลล้ม/งานค้าง/สิทธิ์ข้อมูล)
+        let sloText = "";
+        try {
+          const { computeSlo, sloLine } = await import("./ops/slo.ts");
+          sloText = sloLine(await computeSlo(env)) + "\n";
+        } catch { /* SLO พังไม่กระทบ /status */ }
         // v17 hotfix: สถานะ "ชั้นไหนพัก ตื่นกี่โมง" แบบเห็นเวลาไทยจริง — owner วินิจฉัยเองได้ว่าทำไมช้า
         let coolingLine = "🟢 ทุกชั้นโมเดลพร้อมใช้งาน";
         try {
@@ -676,6 +702,7 @@ async function handleCommandCore(interaction, env, ctx) {
             `\n${latencyLine}\n` +
             `${coolingLine}\n` +
             `${quotaLine}\n` +
+            `${sloText}` +
             `${routerLine}\n` +
             `${backupLine}\n` +
             `${env.SUPABASE_URL && env.SUPABASE_SERVICE_KEY ? openTasks ? "✅ Supabase ตอบได้" : "⚠️ Supabase เข้าถึงไม่ได้" : "⬜ Supabase ไม่ได้ตั้งค่า"}\n${setup}\n` +
