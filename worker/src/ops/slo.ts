@@ -12,12 +12,14 @@ export interface SloSnapshot {
   windowHours: number;
   tasks: { total: number; done: number; failed: number; open: number; successRate: number | null };
   model: { ok: number; fail: number; failRate: number | null; p95Ms: number | null };
+  modelFailuresByClass: { capability: number; quota: number; auth: number; transient: number; unknown: number };
   taskP95Ms: number | null;
   stuckOver60m: number;
   pendingApprovals: number;
   dataGrants: { memory: boolean; quotaLedger: boolean; plans: boolean; missing: string[] };
   deadTools: { tool: string; ok: number; fail: number; failRate: number }[];
   disabledTools: string[];
+  modelHealth: { skipped: string[]; paused: string[] };
   budget: { used: number; cap: number } | null;
 }
 
@@ -65,6 +67,15 @@ export async function computeSlo(env: Env, { force = false } = {}): Promise<SloS
   const mRows = Array.isArray(modelAudit) ? modelAudit : [];
   const mOk = mRows.filter((r: { ok?: boolean }) => r.ok).length;
   const mFail = mRows.length - mOk;
+  // v20: นับความล้มเหลวตามประเภท (cls=capability/quota/auth/transient ที่ mesh จดไว้)
+  const clsOf = (r: { result?: unknown }) => (String(r.result ?? "").match(/cls=(\w+)/) || [])[1];
+  const modelFailuresByClass = { capability: 0, quota: 0, auth: 0, transient: 0, unknown: 0 };
+  for (const r of mRows as { ok?: boolean; result?: unknown }[]) {
+    if (r.ok) continue;
+    const c = clsOf(r);
+    if (c && c in modelFailuresByClass) modelFailuresByClass[c as keyof typeof modelFailuresByClass]++;
+    else modelFailuresByClass.unknown++;
+  }
   const msOf = (rows: { result?: unknown }[]) => rows
     .map((r) => Number((String(r.result ?? "").match(/ms=(\d+)/) || [])[1]))
     .filter((n) => n > 0);
@@ -92,6 +103,12 @@ export async function computeSlo(env: Env, { force = false } = {}): Promise<SloS
     disabledTools = await dt(env);
   } catch { /* ไม่มีข้อมูล = ว่าง */ }
 
+  let modelHealth: SloSnapshot["modelHealth"] = { skipped: [], paused: [] };
+  try {
+    const { modelHealthSnapshot } = await import("./model-health.ts");
+    modelHealth = await modelHealthSnapshot(env);
+  } catch { /* ไม่มีข้อมูล = ว่าง */ }
+
   let budget: SloSnapshot["budget"] = null;
   try {
     const { autoBudgetLeft } = await import("./quota.ts");
@@ -104,12 +121,14 @@ export async function computeSlo(env: Env, { force = false } = {}): Promise<SloS
     windowHours: 24,
     tasks: { total: tRows.length, done, failed, open, successRate: done + failed ? done / (done + failed) : null },
     model: { ok: mOk, fail: mFail, failRate: mRows.length ? mFail / mRows.length : null, p95Ms: pct(modelMs, 0.95) },
+    modelFailuresByClass,
     taskP95Ms: pct(taskMs, 0.95),
     stuckOver60m: Array.isArray(stuck) ? stuck.length : 0,
     pendingApprovals: Array.isArray(pending) ? pending.length : 0,
     dataGrants: grants,
     deadTools,
     disabledTools,
+    modelHealth,
     budget,
   };
   CACHE = { at: Date.now(), data: snap };
@@ -134,5 +153,8 @@ export function sloLine(s: SloSnapshot): string {
   const p95 = s.taskP95Ms == null ? "?" : s.taskP95Ms >= 1000 ? `${(s.taskP95Ms / 1000).toFixed(1)}s` : `${s.taskP95Ms}ms`;
   const grants = s.dataGrants.missing.length ? ` ⚠️ ข้อมูล ${s.dataGrants.missing.length} ตารางอ่านไม่ได้` : "";
   const dead = s.deadTools.length ? ` · เครื่องมือเสี่ยง ${s.deadTools.length}` : "";
-  return `📈 SLO 24 ชม.: งานสำเร็จ ${tr} · โมเดลล้ม ${mr} · งาน p95 ${p95} · ค้าง>60 นาที ${s.stuckOver60m}${dead}${grants}`;
+  const topCls = Object.entries(s.modelFailuresByClass).sort((x, y) => y[1] - x[1]).find(([, n]) => n > 0);
+  const clsLine = topCls ? ` (สาเหตุหลัก: ${topCls[0]} ${topCls[1]})` : "";
+  const skipped = s.modelHealth.skipped.length ? ` · โมเดลข้ามถาวร ${s.modelHealth.skipped.length}` : "";
+  return `📈 SLO 24 ชม.: งานสำเร็จ ${tr} · โมเดลล้ม ${mr}${clsLine} · งาน p95 ${p95} · ค้าง>60 นาที ${s.stuckOver60m}${dead}${skipped}${grants}`;
 }

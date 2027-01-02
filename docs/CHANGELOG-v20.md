@@ -20,3 +20,12 @@
 - Workflow registry + durable execution + outbox (เฟส 2)
 - การย้าย TS ทั้งระบบ + eval harness แบบ LLM-judge (เฟส 3)
 - เปิด plan mode ด้วย acceptance criteria (เฟส 4)
+
+## v20.1 (Phase 1) — Tool contracts + Policy engine + Model health split
+วันที่: 2 มกราคม 2027
+
+- **สัญญาความสามารถ (contracts.ts):** เครื่องมือหลัก 16 ตัวมีสัญญาแบบ typed ครบ (required/type/enum/min-max length + requiredScope + idempotency + version) — `execTool` ตรวจ args ก่อนแตะระบบภายนอก และ error บอกวิธีแก้เป็นภาษาไทย (ตามแนวทาง Anthropic "Writing tools for agents") ไม่ใช่รหัสดิบ
+- **Policy engine (policy.ts):** ตรวจ scope ตาม role และ idempotency guard ในจุดเดียวก่อนลงมือจริง — เครื่องมือ "guarded" (สร้างช่อง, เสนอโครงการ) ห้ามสร้างซ้ำภายใน 5 นาที (กันโมเดล retry แล้วได้ของซ้ำสองชิ้น) เก็บใน `agent_config.policy_guard_v1` ไม่ต้องมี DDL
+- **แยกประเภทความล้มเหลวของโมเดล (model-health.ts):** จำแนกเป็น capability / quota / auth / transient จาก status+ข้อความจริง แล้ว persist ต่อ (provider, model) ใน `agent_config.model_health_v1` — capability → ข้ามโมเดลถาวรข้าม isolate (แก้เคส llama-3.3-70b 5006 ที่เคยถูกลองใหม่ทุกวัน), auth → พัก 6 ชม. ไม่ retry เปล่า (รอเปลี่ยน key), quota → ใช้เวลารีเซ็ตจริงเดิม + จดประเภท
+- **SLO เพิ่มมิติ:** `/internal/slo` และ `/status` แสดงสาเหตุหลักของความล้มเหลว (เช่น "โมเดลล้ม 36% (สาเหตุหลัก: quota 429)") และจำนวนโมเดลที่ถูกข้ามถาวร
+- **ทดสอบ:** เพิ่ม `v20-phase1.test.mjs` (40 ข้อ รวม behavior จริงของ guard + model-health ผ่าน mock) · รวม 21 ชุดผ่านครบ · typecheck ผ่าน

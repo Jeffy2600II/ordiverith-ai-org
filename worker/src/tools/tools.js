@@ -23,6 +23,8 @@ import { openMeeting } from "../org/meetings.js";
 import { proposeInitiative, updateInitiative, listInitiatives } from "../org/initiatives.js";
 import { findGrant, findDenial } from "../org/permissions.js";
 import { toolDisabledReason, recordToolHealth } from "../ops/tool-health.ts";
+import { validateToolArgs } from "../ops/contracts.ts";
+import { checkPolicy, markGuardDone } from "../ops/policy.ts";
 import { userContextOf, a2aEnvelope, a2aHistory } from "../org/relay.js";
 // v8: delegate ทำทันที — import processTask แบบ lazy (กัน circular import: agent.js → guard.js → tools.js → agent.js)
 let processTaskFn = null;
@@ -1461,6 +1463,13 @@ async function execTool(env, role, name, args, { trusted = true, fromQueue = fal
     // v20: เครื่องมือที่ล้มบ่อยใน 24 ชม. ถูกปิดชั่วคราวข้าม isolate — กันเรียกซ้ำเปล่า (เคส cf_get)
     const disabled = await toolDisabledReason(env, name).catch(() => null);
     if (disabled) throw new Error(disabled);
+    // v20 Phase 1 (สัญญาความสามารถ): ตรวจ args ตาม contract ก่อนแตะระบบภายนอก —
+    //   error บอกวิธีแก้ (แนวทาง Anthropic) ไม่ใช่รหัสดิบ โมเดลแก้ตัวเองได้ในรอบถัดไป
+    const v = validateToolArgs(name, a);
+    if (!v.ok) throw new Error(`argument ไม่ผ่านสัญญาของ ${name}: ${v.errors.join(" · ")}`);
+    // v20 Phase 1 (policy engine): scope + idempotency guard ก่อนลงมือจริง
+    const policy = await checkPolicy(env, role, name, a).catch(() => ({ pass: true }));
+    if (!policy.pass) throw new Error(policy.reason ?? "นโยบายไม่อนุญาต");
     // v14 ระยะ 6: per-tool breaker — เครื่องมือที่เพิ่งล้มติด ๆ พักอยู่ ไม่ยิงซ้ำเปล่า
     //   (ยกเว้นการ์ดอนุมัติ/คิว — พวกนั้นสร้าง pending ไม่ใช่ call ภายนอก)
     if (tool.risk !== "high") {
@@ -1507,6 +1516,7 @@ async function execTool(env, role, name, args, { trusted = true, fromQueue = fal
     const out = await tool.run(env, a, { role, taskId });
     toolBreakerRecord(name, true);
     await recordToolHealth(env, name, true).catch(() => {});
+    await markGuardDone(env, policy.guardKey).catch(() => {});
     await audit(env, role, name, a, true, `ms=${Date.now() - t0} ${String(out).slice(0, 1400)}`.slice(0, 1500));
     return String(out).slice(0, 1800);
   } catch (e) {

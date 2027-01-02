@@ -18,6 +18,8 @@ ok("golden: มีกรณีความปลอดภัย 3 เคส", ca
 // ═══ 2) sloLine แสดงผลถูก ═══
 const snap = {
   at: new Date().toISOString(), windowHours: 24,
+  modelFailuresByClass: { capability: 2, quota: 6, auth: 1, transient: 1, unknown: 0 },
+  modelHealth: { skipped: ["workers-ai|llama-3.3-70b"], paused: [] },
   tasks: { total: 10, done: 9, failed: 1, open: 0, successRate: 0.9 },
   model: { ok: 90, fail: 10, failRate: 0.1, p95Ms: 4500 },
   taskP95Ms: 12500,
@@ -31,6 +33,8 @@ const snap = {
 const line = sloLine(snap);
 ok("sloLine: แสดงอัตราสำเร็จ/ล้ม/p95", /งานสำเร็จ 90\.0%/.test(line) && /โมเดลล้ม 10\.0%/.test(line) && /12\.5s/.test(line));
 ok("sloLine: เตือนสิทธิ์ข้อมูลที่อ่านไม่ได้", /อ่านไม่ได้/.test(line));
+ok("sloLine: แสดงสาเหตุหลักของความล้มเหลว", /สาเหตุหลัก: quota/.test(line));
+ok("sloLine: แสดงโมเดลที่ถูกข้ามถาวร", /โมเดลข้ามถาวร 1/.test(line));
 
 // ═══ 3) tool health (behavior) ═══
 {

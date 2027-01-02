@@ -2,6 +2,7 @@ import { trim as _ } from "../data/text.ts";
 import { getConfig, setConfig, sb, audit } from "../data/store.ts";
 import { recordQuota, providerOf, canSpend } from "../ops/quota.ts"; // v18 Quota Governor
 import { zaiToolLayer, openRouterToolLayer, mistralToolLayer, geminiToolLayer } from "../tools/providers-extra.js"; // v16/v19: ชั้นสำรอง Z.ai/OpenRouter/Mistral/Gemini
+import { classifyModelFailure, recordModelFailure, modelSkippedReason } from "../ops/model-health.ts"; // v20: แยกประเภทความล้มเหลวของโมเดล
 let LIVE_CFG = {};
 let QUOTA_KIND = "auto"; // v19.1: ชนิดงานของ call ปัจจุบัน (user/auto) สำหรับแยกงบโควตา
 
@@ -498,7 +499,10 @@ async function recordUsage(env, modelName, tokens, isErr, cached = 0, why = "") 
           await persistCooldown(env, cdName(model, k.id), waitMs);
           if (GROQ_STICKY.get(model) === k.id) clearSticky(env, model); // v8.2: คีย์ที่ยึดอยู่พัง → ปล่อยให้เลือกใหม่รอบถัดไป
           const remH2 = res.headers.get("x-ratelimit-remaining-tokens");
-          await recordUsage(env, model, 0, true, 0, `${res.status} ra=${retryAfter || "?"}s rem=${remH2 ?? "?"} key=${k.id} ${msg.slice(0, 90)}`);
+          // v20: จำแนกประเภทความล้มเหลว (quota/auth/transient) — auth = พัก 6 ชม. ต่อ provider ไม่ retry เปล่า
+          const clsG = classifyModelFailure(res.status, msg);
+          await recordModelFailure(env, "groq", model, clsG, msg).catch(() => {});
+          await recordUsage(env, model, 0, true, 0, `cls=${clsG} ${res.status} ra=${retryAfter || "?"}s rem=${remH2 ?? "?"} key=${k.id} ${msg.slice(0, 80)}`);
           last = out;
           continue;
         }
@@ -873,7 +877,10 @@ async function toolChat(env, { system, messages, tools, maxTokens = 2000, kind =
   const wb = await canSpend(env, "workers-ai").catch(() => ({ ok: true }));
   if (env.AI && wb.ok) {
     for (const modelName of WORKERS_AI_MODELS) {
-      if (WAI_TOOL_UNSUPPORTED.has(modelName)) continue; // v19.4: โมเดลนี้ไม่รองรับ tool-calling
+      if (WAI_TOOL_UNSUPPORTED.has(modelName)) continue; // v19.4: โมเดลนี้ไม่รองรับ tool-calling (isolate นี้)
+      // v20: โมเดลที่ถูกข้ามถาวรข้าม isolate (persist ใน agent_config) — กันเรียกซ้ำทุกวัน
+      const skipReason = await modelSkippedReason(env, "workers-ai", modelName).catch(() => null);
+      if (skipReason) { attempts.push(`${modelName.split("/").pop()}: [v20] ${skipReason.slice(0, 70)}`); continue; }
       if (cooldownUntil("workers-ai")) break; // โควตา 4006 พักทั้ง provider
       if (waiBucketFull()) { // ระยะ 3: burst เกิน 30 call/นาที — ส่งต่อให้ Groq แทนการเผา neurons รัว
         attempts.push(`workers-ai: เพดานชั่วคราว ${WAI_BUCKET_SIZE} call/นาที — ไปชั้นถัดไป`);
@@ -888,9 +895,11 @@ async function toolChat(env, { system, messages, tools, maxTokens = 2000, kind =
       } catch (err) {
         WAI_BUCKET.push(Date.now()); // พลาดก็นับ — กัน retry รัวทำ 4006 เร็วขึ้น
         attempts.push(`${short}: ${String(err.message).slice(0, 90)}`);
-        // v19.4: 5006/oneOf = "โมเดลนี้ไม่รองรับรูปแบบ tool-calling" ไม่ใช่โควตา — ข้ามโมเดลนี้ไปเลย
-        //   ห้ามนับ fail-streak ของ provider (เดิมพัก workers-ai ทั้งยวดทั้งที่ gpt-oss-120b ใช้ได้)
-        if (/5006|oneOf|required properties/i.test(String(err.message))) {
+        // v20: จำแนกประเภทความล้มเหลว (capability/quota/auth/transient) แล้วจด persist ต่อโมเดล
+        const cls = classifyModelFailure(undefined, String(err.message));
+        await recordModelFailure(env, "workers-ai", modelName, cls, String(err.message)).catch(() => {});
+        // v19.4 + v20: capability (5006/oneOf) = โมเดลนี้ไม่รองรับ tool-calling — ข้ามถาวร (ทั้ง isolate และข้ามวัน)
+        if (cls === "capability") {
           WAI_TOOL_UNSUPPORTED.add(modelName);
           continue;
         }
@@ -923,6 +932,9 @@ async function toolChat(env, { system, messages, tools, maxTokens = 2000, kind =
   const models = gb.ok ? [...new Set([...GROQ_MODELS, ...extra, ...GROQ_PREFERRED.filter((x) => avail.includes(x))])] : [];
   for (const modelName of models) {
     const short = modelName.split("/").pop();
+    // v20: โมเดลที่ถูกข้ามถาวร (capability) หรือพักด้วยเหตุ auth — ข้ามไปเลยไม่เสียเวลายิง
+    const skipG = await modelSkippedReason(env, "groq", modelName).catch(() => null);
+    if (skipG) { attempts.push(`${short}: [v20] ${skipG.slice(0, 70)}`); continue; }
     const payload = {
       model: modelName,
       messages: [{ role: "system", content: system }, ...messages],
